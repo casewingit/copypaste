@@ -440,8 +440,8 @@ namespace Copypaste
             string data;
             RunProcess(binary, "status --json", out code, out data);
 
-            TailscaleIdentity parsed;
-            string backendState;
+            TailscaleIdentity parsed = null;
+            string backendState = null;
             if (code == 0 && TryParseStatus(data, out parsed, out backendState) && parsed != null &&
                 (string.IsNullOrEmpty(backendState) || string.Equals(backendState, "Running", StringComparison.OrdinalIgnoreCase)))
             {

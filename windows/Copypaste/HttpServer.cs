@@ -87,7 +87,7 @@ namespace Copypaste
                 }
 
                 var accepted = client;
-                Task.Run(() => HandleConnection(accepted));
+                var _ = Task.Run(() => HandleConnection(accepted));
             }
         }
 
