@@ -200,14 +200,23 @@ namespace Copypaste.Tests
             var statusJson = @"{
                 ""BackendState"": ""Running"",
                 ""Self"": { ""DNSName"": ""win-pc.tail1234.ts.net."", ""UserID"": 123456789012345 },
-                ""User"": { ""123456789012345"": { ""LoginName"": ""alice@example.com"" } }
+                ""User"": { ""123456789012345"": { ""LoginName"": ""alice@example.com"" } },
+                ""Peer"": {
+                    ""p1"": { ""DNSName"": ""macbook.tail1234.ts.net."", ""UserID"": 123456789012345, ""Online"": true },
+                    ""p2"": { ""DNSName"": ""offline-mac.tail1234.ts.net."", ""UserID"": 123456789012345, ""Online"": false },
+                    ""p3"": { ""DNSName"": ""bob-pc.tail1234.ts.net."", ""UserID"": 999999, ""Online"": true },
+                    ""p4"": { ""DNSName"": ""tagged-srv.tail1234.ts.net."", ""UserID"": 123456789012345, ""Online"": true, ""Tags"": [""tag:server""] }
+                }
             }";
             TailscaleIdentity id;
             string state;
-            Assert(TailscaleClient.TryParseStatus(statusJson, out id, out state), "status parses");
+            List<string> peers;
+            Assert(TailscaleClient.TryParseStatus(statusJson, out id, out state, out peers), "status parses");
             AssertEqual("Running", state, "backend state");
             AssertEqual("win-pc.tail1234.ts.net", id.Host, "host trimmed trailing dot");
             AssertEqual("alice@example.com", id.Login, "login name");
+            AssertEqual(1, peers.Count, "only online same-user untagged peer included");
+            AssertEqual("macbook.tail1234.ts.net", peers[0], "peer dns parsed");
 
             var secret = "0123456789abcdef0123456789abcdef01234567";
             AssertEqual(
@@ -274,7 +283,11 @@ namespace Copypaste.Tests
                 var identity = new TailscaleIdentity { Host = "win-pc.tail.ts.net", Login = "alice@example.com" };
                 var secret = "testsecret0123456789testsecret0123456789";
 
-                using (var server = new HttpServer(store, () => identity, 0, 8765, secret))
+                var syncedEvents = new List<Tuple<string, byte[], string, string, string>>();
+                using (var server = new HttpServer(store, () => identity, 0, 8765, secret, (k, b, h, u, f) =>
+                {
+                    lock (syncedEvents) { syncedEvents.Add(Tuple.Create(k, b, h, u, f)); }
+                }))
                 {
                     server.Start();
                     var baseUri = "http://127.0.0.1:" + server.LocalPort;
@@ -471,6 +484,92 @@ namespace Copypaste.Tests
                             var res = http.SendAsync(req).GetAwaiter().GetResult();
                             AssertEqual(HttpStatusCode.OK, res.StatusCode, "image download -> 200");
                             Assert(res.Content.Headers.ContentDisposition != null && res.Content.Headers.ContentDisposition.DispositionType == "attachment", "image download has attachment");
+                        }
+
+                        // 14. POST /sync endpoint tests (auth, text, image, link, size cap, sensitive text filter)
+                        var syncUrl = baseUri + "/" + secret + "/sync";
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Kind", "text");
+                            req.Content = new ByteArrayContent(Encoding.UTF8.GetBytes("missing header"));
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.Forbidden, res.StatusCode, "sync without X-Copypaste-Sync -> 403");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "text");
+                            req.Headers.Add("X-Copypaste-Hash", "hash-text-1");
+                            req.Headers.Add("X-Copypaste-From", "macbook.tail.ts.net");
+                            req.Content = new ByteArrayContent(new UTF8Encoding(false).GetBytes("맥에서 복사한 텍스트"));
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.NoContent, res.StatusCode, "sync text -> 204");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "image");
+                            req.Headers.Add("X-Copypaste-Hash", "hash-img-1");
+                            req.Headers.Add("X-Copypaste-Url", "https://macbook.tail.ts.net:8765/s/abc/image.png");
+                            req.Headers.Add("X-Copypaste-From", "macbook.tail.ts.net");
+                            req.Content = new ByteArrayContent(fakePng);
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.NoContent, res.StatusCode, "sync image -> 204");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "image");
+                            req.Content = new ByteArrayContent(Encoding.ASCII.GetBytes("NOT_A_PNG"));
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.BadRequest, res.StatusCode, "sync invalid png -> 400");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "link");
+                            req.Content = new ByteArrayContent(Encoding.UTF8.GetBytes("https://macbook.tail.ts.net:8765/s/xyz/big.zip"));
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.NoContent, res.StatusCode, "sync link -> 204");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "text");
+                            req.Content = new ByteArrayContent(new byte[Config.SyncMaxTextBytes + 1]);
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.RequestEntityTooLarge, res.StatusCode, "oversized text sync -> 413");
+                        }
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, syncUrl))
+                        {
+                            req.Headers.Host = "win-pc.tail.ts.net:8765";
+                            req.Headers.Add("Tailscale-User-Login", identity.Login);
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", "text");
+                            req.Content = new ByteArrayContent(Encoding.UTF8.GetBytes("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"));
+                            var res = http.SendAsync(req).GetAwaiter().GetResult();
+                            AssertEqual(HttpStatusCode.NoContent, res.StatusCode, "sensitive text ignored -> 204");
+                        }
+                        lock (syncedEvents)
+                        {
+                            AssertEqual(3, syncedEvents.Count, "exactly 3 valid sync events delivered");
+                            AssertEqual("text", syncedEvents[0].Item1, "event 0 kind");
+                            AssertEqual("맥에서 복사한 텍스트", Encoding.UTF8.GetString(syncedEvents[0].Item2), "event 0 body");
+                            AssertEqual("image", syncedEvents[1].Item1, "event 1 kind");
+                            Assert(syncedEvents[1].Item2.SequenceEqual(fakePng), "event 1 png bytes");
+                            AssertEqual("link", syncedEvents[2].Item1, "event 2 kind");
                         }
                     }
                 }

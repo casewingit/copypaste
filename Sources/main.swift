@@ -65,6 +65,10 @@ func log(_ s: String) {
 let maxTextShareBytes = 10 * 1024 * 1024  // 10 MB
 let maxImageShareBytes = 50 * 1024 * 1024 // 50 MB
 let maxBlobShares = 100
+let syncMaxTextBytes = 256 * 1024         // 256 KB 초과 텍스트는 링크로 동기화
+let syncMaxImageBytes = 5 * 1024 * 1024   // 5 MB 초과 이미지는 링크로 동기화
+let syncMaxLinkBytes = 8 * 1024
+let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
 
 func randomToken(_ length: Int) -> String {
     let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -298,6 +302,11 @@ final class Tailscale {
     private var _identity: Identity?
     var identity: Identity? { lock.lock(); defer { lock.unlock() }; return _identity }
 
+    /// 같은 계정의 온라인 피어 목록 (자기 자신·태그 기기 제외)
+    private var _peers: [String] = []
+    var peers: [String] { lock.lock(); defer { lock.unlock() }; return _peers }
+    private var lastServeCheck: Date = .distantPast
+
     /// 링크를 만들 수 없는 이유. nil이면 정상. 메뉴 막대에 그대로 보여 준다.
     private var _problem: String? = "Tailscale 연결 확인 중…"
     var problem: String? { lock.lock(); defer { lock.unlock() }; return _problem }
@@ -393,31 +402,54 @@ final class Tailscale {
                var dns = me["DNSName"] as? String, !dns.isEmpty {
                 if dns.hasSuffix(".") { dns.removeLast() }
                 var login = ""
-                if let uid = me["UserID"] as? NSNumber,
+                let selfUid = (me["UserID"] as? NSNumber)?.stringValue ?? ""
+                if !selfUid.isEmpty,
                    let users = j["User"] as? [String: Any],
-                   let u = users[uid.stringValue] as? [String: Any] {
+                   let u = users[selfUid] as? [String: Any] {
                     login = u["LoginName"] as? String ?? ""
                 }
+                var onlinePeers: [String] = []
+                if !selfUid.isEmpty, let peerMap = j["Peer"] as? [String: Any] {
+                    for (_, rawPeer) in peerMap {
+                        guard let p = rawPeer as? [String: Any],
+                              (p["Online"] as? Bool) == true,
+                              let puid = (p["UserID"] as? NSNumber)?.stringValue, puid == selfUid,
+                              var pdns = p["DNSName"] as? String, !pdns.isEmpty else { continue }
+                        if let tags = p["Tags"] as? [String], !tags.isEmpty { continue }
+                        if pdns.hasSuffix(".") { pdns.removeLast() }
+                        if pdns.lowercased() != dns.lowercased() {
+                            onlinePeers.append(pdns)
+                        }
+                    }
+                }
+                onlinePeers.sort()
+
                 self.lock.lock()
                 let first = self._identity == nil
+                let prevHost = self._identity?.host
                 self._identity = Identity(host: dns, login: login)
+                self._peers = onlinePeers
+                let needServeCheck = self._problem != nil || prevHost != dns || Date().timeIntervalSince(self.lastServeCheck) >= 600
                 self.lock.unlock()
                 if first { log("tailscale: \(dns) (\(login))") }
                 if login.isEmpty || login == "tagged-devices" {
                     // 계정이 없는 기기는 "같은 계정" 확인을 할 수 없으므로 서비스하지 않는다.
                     self.set(problem: "태그된 기기에서는 사용할 수 없습니다 (소유 계정 없음)")
-                } else {
+                } else if needServeCheck {
                     let problem = self.ensureServe(host: dns)
+                    if problem == nil {
+                        self.lock.lock(); self.lastServeCheck = Date(); self.lock.unlock()
+                    }
                     if problem == nil && self.problem != nil { log("준비 완료: https://\(dns):\(publicPort)/") }
                     self.set(problem: problem)
                 }
-                // 기기 이름이 바뀌거나 serve 설정이 지워진 경우를 위해 10분마다 다시 확인한다.
-                DispatchQueue.global().asyncAfter(deadline: .now() + (self.problem == nil ? 600 : 30)) { self.setup() }
+                // 피어 목록은 60초마다 갱신하고, serve 설정은 10분마다 다시 확인한다.
+                DispatchQueue.global().asyncAfter(deadline: .now() + (self.problem == nil ? 60 : 30)) { self.setup() }
             } else {
                 var why = self.binary == nil ? "Tailscale 앱을 찾을 수 없습니다" : "Tailscale에 로그인되어 있지 않거나 꺼져 있습니다"
                 if code == 0, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let st = j["BackendState"] as? String, st != "Running" { why += " (\(st))" }
-                self.lock.lock(); self._identity = nil; self.lock.unlock()
+                self.lock.lock(); self._identity = nil; self._peers = []; self.lock.unlock()
                 self.set(problem: why)
                 DispatchQueue.global().asyncAfter(deadline: .now() + 30) { self.setup() }
             }
@@ -426,6 +458,34 @@ final class Tailscale {
 }
 
 let tailscale = Tailscale()
+
+let syncSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 4
+    cfg.timeoutIntervalForResource = 10
+    cfg.httpShouldSetCookies = false
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    return URLSession(configuration: cfg)
+}()
+
+func broadcastSync(kind: String, body: Data, hash: String, url: String) {
+    guard tailscale.problem == nil, let id = tailscale.identity else { return }
+    let peers = tailscale.peers
+    guard !peers.isEmpty else { return }
+    for peer in peers {
+        guard let dest = URL(string: "https://\(peer):\(publicPort)/sync") else { continue }
+        var req = URLRequest(url: dest)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("1", forHTTPHeaderField: "X-Copypaste-Sync")
+        req.setValue(kind, forHTTPHeaderField: "X-Copypaste-Kind")
+        req.setValue(hash, forHTTPHeaderField: "X-Copypaste-Hash")
+        req.setValue(url, forHTTPHeaderField: "X-Copypaste-Url")
+        req.setValue(id.host, forHTTPHeaderField: "X-Copypaste-From")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        syncSession.dataTask(with: req) { _, _, _ in }.resume()
+    }
+}
 
 func pctEncode(_ s: String) -> String {
     var allowed = CharacterSet.alphanumerics
@@ -632,11 +692,31 @@ final class Conn {
             if let data { self.buf.append(data) }
             if let r = self.buf.range(of: Data("\r\n\r\n".utf8)) {
                 self.gotRequest = true
-                self.handle(String(decoding: self.buf[..<r.lowerBound], as: UTF8.self))
+                let headerRaw = String(decoding: self.buf[..<r.lowerBound], as: UTF8.self)
+                let rest = Data(self.buf[r.upperBound...])
+                self.buf.removeAll(keepingCapacity: false)
+                self.handle(headerRaw, rest)
             } else if done || err != nil || self.buf.count > 65536 {
                 self.c.cancel()
             } else {
                 self.read()
+            }
+        }
+    }
+
+    private func readBody(_ body: Data, expected: Int, then: @escaping (Data) -> Void) {
+        if body.count >= expected {
+            return then(Data(body.prefix(expected)))
+        }
+        c.receive(minimumIncompleteLength: 1, maximumLength: min(65536, expected - body.count)) { data, _, done, err in
+            var next = body
+            if let data { next.append(data) }
+            if next.count >= expected {
+                then(Data(next.prefix(expected)))
+            } else if done || err != nil {
+                self.c.cancel()
+            } else {
+                self.readBody(next, expected: expected, then: then)
             }
         }
     }
@@ -669,7 +749,7 @@ final class Conn {
         send(d) { self.close() }
     }
 
-    private func handle(_ raw: String) {
+    private func handle(_ raw: String, _ initialBody: Data) {
         let lines = raw.components(separatedBy: "\r\n")
         let parts = lines[0].split(separator: " ")
         guard parts.count >= 2 else { return text("400 Bad Request", "bad request\n") }
@@ -679,7 +759,9 @@ final class Conn {
             guard let i = l.firstIndex(of: ":") else { continue }
             headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
         }
-        guard method == "GET" || method == "HEAD" else { return text("405 Method Not Allowed", "method not allowed\n") }
+        guard method == "GET" || method == "HEAD" || method == "POST" else {
+            return text("405 Method Not Allowed", "method not allowed\n")
+        }
         let headOnly = method == "HEAD"
 
         // 접근 통제 (모두 통과해야 함, 확인할 수 없으면 거부):
@@ -708,6 +790,13 @@ final class Conn {
             return text("404 Not Found", "not found\n", headOnly: headOnly)
         }
         comps.removeFirst()
+
+        if method == "POST" {
+            guard comps.count == 1, comps[0] == "sync" else {
+                return text("405 Method Not Allowed", "method not allowed\n")
+            }
+            return handleSync(headers, initialBody)
+        }
         if comps.isEmpty {
             return text("200 OK", indexPage(), type: "text/html; charset=utf-8", headOnly: headOnly)
         }
@@ -762,6 +851,46 @@ final class Conn {
             sendArchive(share, disposition, headOnly)
         } else {
             sendFile(share.paths[0], disposition, headers["range"], headOnly)
+        }
+    }
+
+    private func handleSync(_ headers: [String: String], _ initialBody: Data) {
+        guard headers["x-copypaste-sync"] == "1" else {
+            return text("403 Forbidden", "forbidden\n")
+        }
+        let kind = headers["x-copypaste-kind"] ?? ""
+        let maxLen: Int
+        switch kind {
+        case "text": maxLen = syncMaxTextBytes
+        case "image": maxLen = syncMaxImageBytes
+        case "link": maxLen = syncMaxLinkBytes
+        default: return text("400 Bad Request", "invalid kind\n")
+        }
+        guard let lenStr = headers["content-length"], let contentLen = Int(lenStr), contentLen > 0, contentLen <= maxLen else {
+            return text("413 Payload Too Large", "payload too large\n")
+        }
+        let hash = headers["x-copypaste-hash"] ?? ""
+        let shareURL = headers["x-copypaste-url"] ?? ""
+        let fromHost = String((headers["x-copypaste-from"] ?? "?").prefix(128))
+        var done = false
+        q.asyncAfter(deadline: .now() + 15) { if !done { self.c.cancel() } }
+        readBody(initialBody, expected: contentLen) { body in
+            done = true
+            if kind == "image", !body.starts(with: pngMagic) {
+                return self.text("400 Bad Request", "invalid png\n")
+            }
+            if kind == "link" {
+                let s = String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard s.hasPrefix("https://") else { return self.text("400 Bad Request", "invalid url\n") }
+            }
+            if kind == "text" {
+                let s = String(decoding: body, as: UTF8.self)
+                if isSensitiveText(s) { return self.text("204 No Content", "") }
+            }
+            DispatchQueue.main.async {
+                delegate.applyRemoteSync(kind: kind, body: body, hash: hash, url: shareURL, from: fromHost)
+            }
+            self.text("204 No Content", "")
         }
     }
 
@@ -1073,6 +1202,67 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    var syncEnabled: Bool {
+        get {
+            if let e = env["COPYPASTE_SYNC"]?.lowercased() {
+                return e != "0" && e != "false" && e != "off"
+            }
+            if UserDefaults.standard.object(forKey: "syncEnabled") == nil { return true }
+            return UserDefaults.standard.bool(forKey: "syncEnabled")
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "syncEnabled")
+        }
+    }
+
+    var recentRemoteHashes: [String: Date] = [:]
+
+    func markRemoteHash(_ hash: String) {
+        guard !hash.isEmpty else { return }
+        let now = Date()
+        recentRemoteHashes = recentRemoteHashes.filter { now.timeIntervalSince($0.value) < 15 }
+        recentRemoteHashes[hash] = now
+    }
+
+    func isRecentRemoteHash(_ hash: String) -> Bool {
+        guard !hash.isEmpty, let ts = recentRemoteHashes[hash] else { return false }
+        return Date().timeIntervalSince(ts) < 15
+    }
+
+    func applyRemoteSync(kind: String, body: Data, hash: String, url: String, from: String) {
+        guard !paused, syncEnabled else { return }
+        let effectiveHash = hash.isEmpty ? sha256Hex(body) : hash
+        if isRecentRemoteHash(effectiveHash) { return }
+        markRemoteHash(effectiveHash)
+
+        let pb = NSPasteboard.general
+        let item = NSPasteboardItem()
+        switch kind {
+        case "text", "link":
+            let str = String(decoding: body, as: UTF8.self)
+            guard !str.isEmpty else { return }
+            item.setString(str, forType: .string)
+            item.setString("1", forType: markerType)
+        case "image":
+            item.setData(body, forType: .png)
+            if let img = NSImage(data: body), let tiff = img.tiffRepresentation {
+                item.setData(tiff, forType: .tiff)
+            }
+            if url.hasPrefix("https://") {
+                item.setString(url, forType: .string)
+            }
+            item.setString("1", forType: markerType)
+        default:
+            return
+        }
+        pb.clearContents()
+        pb.writeObjects([item])
+        lastChange = pb.changeCount
+        log("클립보드 수신(\(kind)): \(from)")
+        setIcon("arrow.down.circle.fill")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.refreshIcon() }
+    }
+
     /// 처음 실행할 때: 로그인 시 자동 실행을 켜고, 창이 없는 앱이라 어디 있는지 알려 준다.
     func firstRunSetup() {
         guard !UserDefaults.standard.bool(forKey: "didFirstRun") else { return }
@@ -1167,6 +1357,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pb.writeObjects(rebuilt)
             lastChange = pb.changeCount
             log("공유: \(share.name)")
+            if syncEnabled {
+                let linkData = Data(url.utf8)
+                broadcastSync(kind: "link", body: linkData, hash: sha256Hex(linkData), url: url)
+            }
             flashCopiedIcon()
             return
         }
@@ -1195,6 +1389,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
             guard pb.changeCount == seen else { return }
+            let imgHash = sha256Hex(imgData)
+            if isRecentRemoteHash(imgHash) { return }
 
             guard let share = store.addImage(imgData, width: width, height: height),
                   let url = link(for: share) else { return }
@@ -1233,6 +1429,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lastChange = pb.changeCount
             }
             log("공유: \(share.displayTitle)")
+            if syncEnabled {
+                if imgData.count <= syncMaxImageBytes {
+                    broadcastSync(kind: "image", body: imgData, hash: imgHash, url: url)
+                } else {
+                    let linkData = Data(url.utf8)
+                    broadcastSync(kind: "link", body: linkData, hash: sha256Hex(linkData), url: url)
+                }
+            }
             flashCopiedIcon()
             return
         }
@@ -1241,13 +1445,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let txt = plainText, hasNonEmptyText {
             if isOwnShareLink(txt) { return }
             if isSensitiveText(txt) { return log("민감한 텍스트라 공유하지 않음") }
-            if txt.utf8.count > maxTextShareBytes {
-                return log("텍스트가 너무 커서 공유하지 않음 (\(txt.utf8.count) bytes)")
+            let txtData = Data(txt.utf8)
+            if txtData.count > maxTextShareBytes {
+                return log("텍스트가 너무 커서 공유하지 않음 (\(txtData.count) bytes)")
             }
             if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
             guard pb.changeCount == seen else { return }
-            guard let share = store.addText(txt) else { return }
+            let txtHash = sha256Hex(txtData)
+            if isRecentRemoteHash(txtHash) { return }
+            guard let share = store.addText(txt), let url = link(for: share) else { return }
             log("공유: \(share.displayTitle)")
+            if syncEnabled {
+                if txtData.count <= syncMaxTextBytes {
+                    broadcastSync(kind: "text", body: txtData, hash: txtHash, url: url)
+                } else {
+                    let linkData = Data(url.utf8)
+                    broadcastSync(kind: "link", body: linkData, hash: sha256Hex(linkData), url: url)
+                }
+            }
             flashCopiedIcon()
         }
     }
@@ -1258,7 +1473,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: "⚠︎ " + problem, action: nil, keyEquivalent: "")
             menu.addItem(withTitle: "로그 보기", action: #selector(openLog), keyEquivalent: "").target = self
         } else {
-            menu.addItem(withTitle: tailscale.identity?.host ?? "", action: nil, keyEquivalent: "")
+            let host = tailscale.identity?.host ?? ""
+            let peerCount = tailscale.peers.count
+            let headerTitle = peerCount > 0 ? "\(host) (온라인 기기 \(peerCount)대)" : host
+            menu.addItem(withTitle: headerTitle, action: nil, keyEquivalent: "")
         }
         menu.addItem(.separator())
         let shares = store.all().prefix(8)
@@ -1273,6 +1491,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
+        let syncItem = menu.addItem(withTitle: "다른 기기와 클립보드 자동 동기화", action: #selector(toggleSync), keyEquivalent: "")
+        syncItem.target = self
+        syncItem.state = syncEnabled ? .on : .off
         let pause = menu.addItem(withTitle: "일시 정지", action: #selector(togglePause), keyEquivalent: "")
         pause.target = self
         pause.state = paused ? .on : .off
@@ -1295,6 +1516,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pb.setString(url, forType: .string)
         lastChange = pb.changeCount
     }
+
+    @objc func toggleSync() { syncEnabled.toggle() }
 
     @objc func togglePause() {
         paused.toggle()

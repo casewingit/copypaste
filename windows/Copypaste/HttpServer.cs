@@ -18,8 +18,11 @@ namespace Copypaste
         private const int HeaderTimeoutMs = 10000;
         private const int FileChunkSize = 1 << 20; // 1MB
 
+        private static readonly byte[] PngMagic = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
         private readonly Store _store;
         private readonly Func<TailscaleIdentity> _identityProvider;
+        private readonly Action<string, byte[], string, string, string> _onSyncReceived;
         private readonly int _publicPort;
         private readonly string _upstreamSecret;
         private readonly TcpListener _listener;
@@ -29,8 +32,8 @@ namespace Copypaste
 
         public int LocalPort { get; private set; }
 
-        public HttpServer(Store store, TailscaleClient tailscale)
-            : this(store, () => tailscale.Identity, Config.LocalPort, Config.PublicPort, Security.UpstreamSecret)
+        public HttpServer(Store store, TailscaleClient tailscale, Action<string, byte[], string, string, string> onSyncReceived = null)
+            : this(store, () => tailscale.Identity, Config.LocalPort, Config.PublicPort, Security.UpstreamSecret, onSyncReceived)
         {
         }
 
@@ -39,10 +42,12 @@ namespace Copypaste
             Func<TailscaleIdentity> identityProvider,
             int localPort,
             int publicPort,
-            string upstreamSecret)
+            string upstreamSecret,
+            Action<string, byte[], string, string, string> onSyncReceived = null)
         {
             _store = store;
             _identityProvider = identityProvider;
+            _onSyncReceived = onSyncReceived;
             _publicPort = publicPort;
             _upstreamSecret = upstreamSecret;
             _listener = new TcpListener(IPAddress.Loopback, localPort);
@@ -103,9 +108,10 @@ namespace Copypaste
 
                     using (var stream = client.GetStream())
                     {
-                        var rawHeader = ReadRequestHeader(stream);
+                        byte[] leftoverBody;
+                        var rawHeader = ReadRequestHeader(stream, out leftoverBody);
                         if (rawHeader == null) return;
-                        HandleRequest(stream, rawHeader);
+                        HandleRequest(stream, rawHeader, leftoverBody);
                     }
                 }
             }
@@ -118,8 +124,9 @@ namespace Copypaste
             }
         }
 
-        private static string ReadRequestHeader(NetworkStream stream)
+        private static string ReadRequestHeader(NetworkStream stream, out byte[] leftoverBody)
         {
+            leftoverBody = new byte[0];
             var buf = new byte[4096];
             using (var ms = new MemoryStream())
             {
@@ -142,11 +149,44 @@ namespace Copypaste
                     var end = IndexOfHeaderEnd(data, len);
                     if (end >= 0)
                     {
+                        var bodyStart = end + 4;
+                        var bodyLen = len - bodyStart;
+                        if (bodyLen > 0)
+                        {
+                            leftoverBody = new byte[bodyLen];
+                            Buffer.BlockCopy(data, bodyStart, leftoverBody, 0, bodyLen);
+                        }
                         return Encoding.UTF8.GetString(data, 0, end);
                     }
                 }
             }
             return null;
+        }
+
+        private static byte[] ReadRequestBody(NetworkStream stream, byte[] initial, int expectedLength)
+        {
+            var result = new byte[expectedLength];
+            var copied = Math.Min(initial.Length, expectedLength);
+            if (copied > 0)
+            {
+                Buffer.BlockCopy(initial, 0, result, 0, copied);
+            }
+            stream.ReadTimeout = 15000;
+            while (copied < expectedLength)
+            {
+                int n;
+                try
+                {
+                    n = stream.Read(result, copied, expectedLength - copied);
+                }
+                catch
+                {
+                    return null;
+                }
+                if (n <= 0) return null;
+                copied += n;
+            }
+            return result;
         }
 
         private static int IndexOfHeaderEnd(byte[] data, int len)
@@ -161,7 +201,7 @@ namespace Copypaste
             return -1;
         }
 
-        private void HandleRequest(NetworkStream stream, string raw)
+        private void HandleRequest(NetworkStream stream, string raw, byte[] initialBody)
         {
             var lines = raw.Split(new[] { "\r\n" }, StringSplitOptions.None);
             if (lines.Length == 0)
@@ -189,7 +229,8 @@ namespace Copypaste
             }
 
             if (!string.Equals(method, "GET", StringComparison.Ordinal) &&
-                !string.Equals(method, "HEAD", StringComparison.Ordinal))
+                !string.Equals(method, "HEAD", StringComparison.Ordinal) &&
+                !string.Equals(method, "POST", StringComparison.Ordinal))
             {
                 SendText(stream, "405 Method Not Allowed", "method not allowed\n", "text/plain; charset=utf-8", false);
                 return;
@@ -240,6 +281,19 @@ namespace Copypaste
                 return;
             }
             comps.RemoveAt(0);
+
+            if (string.Equals(method, "POST", StringComparison.Ordinal))
+            {
+                if (comps.Count == 1 && string.Equals(comps[0], "sync", StringComparison.Ordinal))
+                {
+                    HandleSync(stream, headers, initialBody);
+                }
+                else
+                {
+                    SendText(stream, "405 Method Not Allowed", "method not allowed\n", "text/plain; charset=utf-8", false);
+                }
+                return;
+            }
 
             if (comps.Count == 0)
             {
@@ -367,6 +421,95 @@ namespace Copypaste
                 headers.TryGetValue("range", out range);
                 SendFile(stream, share.Paths[0], disposition, range, headOnly, what, "application/octet-stream");
             }
+        }
+
+        private void HandleSync(NetworkStream stream, Dictionary<string, string> headers, byte[] initialBody)
+        {
+            string syncMarker;
+            if (!headers.TryGetValue("x-copypaste-sync", out syncMarker) || syncMarker != "1")
+            {
+                SendText(stream, "403 Forbidden", "forbidden\n", "text/plain; charset=utf-8", false);
+                return;
+            }
+
+            string kind;
+            headers.TryGetValue("x-copypaste-kind", out kind);
+            int maxLen;
+            if (kind == "text") maxLen = Config.SyncMaxTextBytes;
+            else if (kind == "image") maxLen = Config.SyncMaxImageBytes;
+            else if (kind == "link") maxLen = Config.SyncMaxLinkBytes;
+            else
+            {
+                SendText(stream, "400 Bad Request", "invalid kind\n", "text/plain; charset=utf-8", false);
+                return;
+            }
+
+            string lenStr;
+            int contentLen;
+            if (!headers.TryGetValue("content-length", out lenStr) ||
+                !int.TryParse(lenStr, NumberStyles.None, CultureInfo.InvariantCulture, out contentLen) ||
+                contentLen <= 0 || contentLen > maxLen)
+            {
+                SendText(stream, "413 Payload Too Large", "payload too large\n", "text/plain; charset=utf-8", false);
+                return;
+            }
+
+            var body = ReadRequestBody(stream, initialBody, contentLen);
+            if (body == null) return;
+
+            if (kind == "image" && !HasPngMagic(body))
+            {
+                SendText(stream, "400 Bad Request", "invalid png\n", "text/plain; charset=utf-8", false);
+                return;
+            }
+            if (kind == "link")
+            {
+                var s = Encoding.UTF8.GetString(body).Trim();
+                if (!s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    SendText(stream, "400 Bad Request", "invalid url\n", "text/plain; charset=utf-8", false);
+                    return;
+                }
+            }
+            if (kind == "text")
+            {
+                var s = Encoding.UTF8.GetString(body);
+                if (Security.IsSensitiveText(s))
+                {
+                    SendNoContent(stream);
+                    return;
+                }
+            }
+
+            string hash, shareUrl, fromHost;
+            headers.TryGetValue("x-copypaste-hash", out hash);
+            headers.TryGetValue("x-copypaste-url", out shareUrl);
+            headers.TryGetValue("x-copypaste-from", out fromHost);
+            if (fromHost != null && fromHost.Length > 128) fromHost = fromHost.Substring(0, 128);
+
+            var cb = _onSyncReceived;
+            if (cb != null)
+            {
+                cb(kind, body, hash ?? "", shareUrl ?? "", fromHost ?? "?");
+            }
+            SendNoContent(stream);
+        }
+
+        private static bool HasPngMagic(byte[] data)
+        {
+            if (data == null || data.Length < PngMagic.Length) return false;
+            for (var i = 0; i < PngMagic.Length; i++)
+            {
+                if (data[i] != PngMagic[i]) return false;
+            }
+            return true;
+        }
+
+        private static void SendNoContent(NetworkStream stream)
+        {
+            var hdr = BuildHeader("204 No Content", new[] { new KeyValuePair<string, string>("Content-Length", "0") });
+            stream.Write(hdr, 0, hdr.Length);
+            stream.Flush();
         }
 
         private string FormatRemaining(Share s, DateTime now)

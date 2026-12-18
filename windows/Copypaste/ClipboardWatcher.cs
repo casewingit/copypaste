@@ -55,18 +55,23 @@ namespace Copypaste
         private readonly Store _store;
         private readonly TailscaleClient _tailscale;
         private readonly Action _onShared;
+        private readonly Action _onRemoteReceived;
         private readonly System.Windows.Forms.Timer _debounceTimer;
+        private readonly Dictionary<string, DateTime> _recentRemoteHashes = new Dictionary<string, DateTime>(StringComparer.Ordinal);
 
         private uint _lastSeq;
         private bool _disposed;
 
         public bool Paused { get; set; }
+        public bool SyncEnabled { get; set; }
 
-        public ClipboardWatcher(Store store, TailscaleClient tailscale, Action onShared)
+        public ClipboardWatcher(Store store, TailscaleClient tailscale, Action onShared, Action onRemoteReceived = null)
         {
             _store = store;
             _tailscale = tailscale;
             _onShared = onShared;
+            _onRemoteReceived = onRemoteReceived;
+            SyncEnabled = Config.GetSyncEnabled();
 
             _cfMarker = RegisterClipboardFormat(Config.MarkerFormatName);
             _cfPreferredDropEffect = RegisterClipboardFormat("Preferred DropEffect");
@@ -346,6 +351,11 @@ namespace Copypaste
             if (wrote)
             {
                 Config.Log("공유: " + share.Name);
+                if (SyncEnabled)
+                {
+                    var linkBytes = new UTF8Encoding(false).GetBytes(url);
+                    _tailscale.BroadcastSync("link", linkBytes, Security.Sha256Hex(linkBytes), url);
+                }
                 NotifyShared();
             }
         }
@@ -409,6 +419,8 @@ namespace Copypaste
                 }
 
                 if (GetClipboardSequenceNumber() != seen) return;
+                var imgHash = Security.Sha256Hex(pngBytes);
+                if (IsRecentRemoteHash(imgHash)) return;
 
                 var share = _store.AddImage(pngBytes, width, height);
                 if (share == null) return;
@@ -435,6 +447,18 @@ namespace Copypaste
                 }
 
                 Config.Log("공유: " + share.DisplayTitle);
+                if (SyncEnabled)
+                {
+                    if (pngBytes.Length <= Config.SyncMaxImageBytes)
+                    {
+                        _tailscale.BroadcastSync("image", pngBytes, imgHash, url);
+                    }
+                    else
+                    {
+                        var linkBytes = new UTF8Encoding(false).GetBytes(url);
+                        _tailscale.BroadcastSync("link", linkBytes, Security.Sha256Hex(linkBytes), url);
+                    }
+                }
                 NotifyShared();
             }
             catch
@@ -457,7 +481,8 @@ namespace Copypaste
                 Config.Log("민감한 텍스트라 공유하지 않음");
                 return;
             }
-            if (Encoding.UTF8.GetByteCount(text) > Store.MaxTextShareBytes)
+            var txtBytes = new UTF8Encoding(false).GetBytes(text);
+            if (txtBytes.Length > Store.MaxTextShareBytes)
             {
                 Config.Log("텍스트가 너무 커서 공유하지 않음");
                 return;
@@ -469,12 +494,109 @@ namespace Copypaste
                 return;
             }
             if (GetClipboardSequenceNumber() != seen) return;
+            var txtHash = Security.Sha256Hex(txtBytes);
+            if (IsRecentRemoteHash(txtHash)) return;
 
             var share = _store.AddText(text);
             if (share == null) return;
+            var url = _tailscale.LinkFor(share);
 
             Config.Log("공유: " + share.DisplayTitle);
+            if (SyncEnabled && !string.IsNullOrEmpty(url))
+            {
+                if (txtBytes.Length <= Config.SyncMaxTextBytes)
+                {
+                    _tailscale.BroadcastSync("text", txtBytes, txtHash, url);
+                }
+                else
+                {
+                    var linkBytes = new UTF8Encoding(false).GetBytes(url);
+                    _tailscale.BroadcastSync("link", linkBytes, Security.Sha256Hex(linkBytes), url);
+                }
+            }
             NotifyShared();
+        }
+
+        private void MarkRemoteHash(string hash)
+        {
+            if (string.IsNullOrEmpty(hash)) return;
+            var now = DateTime.UtcNow;
+            var expired = new List<string>();
+            foreach (var kv in _recentRemoteHashes)
+            {
+                if ((now - kv.Value).TotalSeconds >= 15) expired.Add(kv.Key);
+            }
+            for (var i = 0; i < expired.Count; i++) _recentRemoteHashes.Remove(expired[i]);
+            _recentRemoteHashes[hash] = now;
+        }
+
+        private bool IsRecentRemoteHash(string hash)
+        {
+            if (string.IsNullOrEmpty(hash)) return false;
+            DateTime ts;
+            return _recentRemoteHashes.TryGetValue(hash, out ts) && (DateTime.UtcNow - ts).TotalSeconds < 15;
+        }
+
+        public void ApplyRemoteSync(string kind, byte[] body, string hash, string url, string from)
+        {
+            if (_disposed || Paused || !SyncEnabled || body == null || body.Length == 0) return;
+            var effectiveHash = string.IsNullOrEmpty(hash) ? Security.Sha256Hex(body) : hash;
+            if (IsRecentRemoteHash(effectiveHash)) return;
+            MarkRemoteHash(effectiveHash);
+
+            var applied = false;
+            try
+            {
+                if (kind == "text" || kind == "link")
+                {
+                    var str = Encoding.UTF8.GetString(body);
+                    if (string.IsNullOrEmpty(str)) return;
+                    if (!TryOpenClipboard()) return;
+                    try
+                    {
+                        if (!EmptyClipboard()) return;
+                        if (SetBytes(CF_UNICODETEXT, Encoding.Unicode.GetBytes(str + "\0")))
+                        {
+                            SetBytes(_cfMarker, Encoding.UTF8.GetBytes("1\0"));
+                            applied = true;
+                        }
+                    }
+                    finally
+                    {
+                        CloseClipboard();
+                        _lastSeq = GetClipboardSequenceNumber();
+                    }
+                }
+                else if (kind == "image")
+                {
+                    using (var ms = new MemoryStream(body))
+                    using (var img = Image.FromStream(ms))
+                    using (var bmp = new Bitmap(img))
+                    {
+                        var dataObj = new DataObject();
+                        dataObj.SetData(DataFormats.Bitmap, true, bmp);
+                        dataObj.SetData("PNG", false, new MemoryStream(body));
+                        if (!string.IsNullOrEmpty(url) && url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            dataObj.SetData(DataFormats.UnicodeText, true, url);
+                        }
+                        dataObj.SetData(Config.MarkerFormatName, false, "1");
+                        Clipboard.SetDataObject(dataObj, true);
+                        _lastSeq = GetClipboardSequenceNumber();
+                        applied = true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (applied)
+            {
+                Config.Log("클립보드 수신(" + kind + "): " + from);
+                var handler = _onRemoteReceived;
+                if (handler != null) handler();
+            }
         }
 
         private void NotifyShared()
