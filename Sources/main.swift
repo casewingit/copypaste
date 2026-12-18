@@ -1,9 +1,10 @@
-// copypaste — Finder에서 파일을 복사하면 tailnet 전용 공유 링크를 클립보드에 덧붙인다.
+// copypaste — 파일·이미지·텍스트를 복사하면 tailnet 전용 공유 링크를 만든다.
 //
 // 구성: (1) 클립보드 감시  (2) 공유 목록 저장소  (3) 127.0.0.1 HTTP 서버  (4) 메뉴 막대
 // 외부 노출은 `tailscale serve`가 맡는다: https://<기기>.ts.net:8765 -> 127.0.0.1:48765
 
 import AppKit
+import CryptoKit
 import Network
 import Security
 import ServiceManagement
@@ -61,12 +62,48 @@ func log(_ s: String) {
 
 // MARK: - 공유 목록
 
+let maxTextShareBytes = 10 * 1024 * 1024  // 10 MB
+let maxImageShareBytes = 50 * 1024 * 1024 // 50 MB
+let maxBlobShares = 100
+
+func randomToken(_ length: Int) -> String {
+    let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    var rng = SystemRandomNumberGenerator()
+    return String((0..<length).map { _ in alphabet.randomElement(using: &rng)! })
+}
+
+func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func textPreviewTitle(_ text: String) -> String {
+    let line = text
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first(where: { !$0.isEmpty }) ?? ""
+    let collapsed = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    let limit = 34
+    let snippet = collapsed.count > limit ? String(collapsed.prefix(limit)) + "…" : collapsed
+    return snippet.isEmpty ? "텍스트" : "텍스트: \(snippet)"
+}
+
+func isSensitiveText(_ text: String) -> Bool {
+    text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")
+}
+
 struct Share: Codable {
     var token: String
     var paths: [String]
     var name: String
     var isArchive: Bool
     var created: Date
+    var kind: String?        // nil 또는 "file", "text", "image"
+    var title: String?       // 메뉴·목록 표시 이름 (nil이면 name 사용)
+    var blobFile: String?    // blobs/ 내부 파일명 (text/image 전용)
+    var contentHash: String? // 중복 공유 방지용 SHA-256
+
+    var resolvedKind: String { kind ?? "file" }
+    var displayTitle: String { title ?? name }
     var expires: Date { created.addingTimeInterval(shareTTL) }
 }
 
@@ -74,30 +111,58 @@ final class Store {
     private let q = DispatchQueue(label: "copypaste.store")
     private var shares: [Share] = []
     private let file: URL
+    private let blobsDir: URL
 
     init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("copypaste")
+        blobsDir = dir.appendingPathComponent("blobs")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         file = dir.appendingPathComponent("shares.json")
         if let d = try? Data(contentsOf: file), let s = try? JSONDecoder().decode([Share].self, from: d) {
             shares = s
         }
+        q.sync { pruneAndSave() }
     }
 
     private func pruneAndSave() {
-        shares.removeAll { $0.expires < Date() }
+        let now = Date()
+        shares.removeAll { $0.expires < now }
+        // 텍스트·이미지 블롭은 최대 개수까지만 유지해 디스크 사용량을 제한한다.
+        var blobCount = shares.filter { $0.blobFile != nil }.count
+        if blobCount > maxBlobShares {
+            shares.removeAll { s in
+                if blobCount > maxBlobShares && s.blobFile != nil {
+                    blobCount -= 1
+                    return true
+                }
+                return false
+            }
+        }
+        let activeBlobs = Set(shares.compactMap(\.blobFile))
+        if let files = try? FileManager.default.contentsOfDirectory(atPath: blobsDir.path) {
+            for f in files where !activeBlobs.contains(f) {
+                try? FileManager.default.removeItem(at: blobsDir.appendingPathComponent(f))
+            }
+        }
         if let d = try? JSONEncoder().encode(shares) {
             try? d.write(to: file, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
     }
 
+    func blobURL(for share: Share) -> URL? {
+        guard let bf = share.blobFile, !bf.isEmpty, !bf.contains("/") else { return nil }
+        return blobsDir.appendingPathComponent(bf)
+    }
+
     /// 같은 파일을 다시 복사하면 같은 링크를 재사용하고 만료 시간만 갱신한다.
     func add(paths: [String]) -> Share {
         q.sync {
-            if let i = shares.firstIndex(where: { $0.paths == paths }) {
+            if let i = shares.firstIndex(where: { $0.resolvedKind == "file" && $0.paths == paths }) {
                 var s = shares.remove(at: i)
                 s.created = Date()
                 shares.append(s)
@@ -116,10 +181,73 @@ final class Store {
                 archive = true
                 name = "\(first) 외 \(paths.count - 1)개.zip"
             }
-            let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-            var rng = SystemRandomNumberGenerator()
-            let token = String((0..<22).map { _ in alphabet.randomElement(using: &rng)! }) // 약 130비트
-            let s = Share(token: token, paths: paths, name: name, isArchive: archive, created: Date())
+            let token = randomToken(22) // 약 130비트
+            let s = Share(token: token, paths: paths, name: name, isArchive: archive, created: Date(),
+                          kind: "file", title: nil, blobFile: nil, contentHash: nil)
+            shares.append(s)
+            pruneAndSave()
+            return s
+        }
+    }
+
+    func addText(_ text: String) -> Share? {
+        let data = Data(text.utf8)
+        guard !data.isEmpty, data.count <= maxTextShareBytes else { return nil }
+        let hash = sha256Hex(data)
+        return q.sync {
+            if let i = shares.firstIndex(where: { $0.resolvedKind == "text" && $0.contentHash == hash }),
+               let url = blobURL(for: shares[i]), FileManager.default.fileExists(atPath: url.path) {
+                var s = shares.remove(at: i)
+                s.created = Date()
+                shares.append(s)
+                pruneAndSave()
+                return s
+            }
+            let token = randomToken(22)
+            let blobName = "\(token).txt"
+            let dest = blobsDir.appendingPathComponent(blobName)
+            do {
+                try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                try data.write(to: dest, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+            } catch {
+                return nil
+            }
+            let s = Share(token: token, paths: [], name: "text.txt", isArchive: false, created: Date(),
+                          kind: "text", title: textPreviewTitle(text), blobFile: blobName, contentHash: hash)
+            shares.append(s)
+            pruneAndSave()
+            return s
+        }
+    }
+
+    func addImage(_ pngData: Data, width: Int, height: Int) -> Share? {
+        guard !pngData.isEmpty, pngData.count <= maxImageShareBytes else { return nil }
+        let hash = sha256Hex(pngData)
+        return q.sync {
+            if let i = shares.firstIndex(where: { $0.resolvedKind == "image" && $0.contentHash == hash }),
+               let url = blobURL(for: shares[i]), FileManager.default.fileExists(atPath: url.path) {
+                var s = shares.remove(at: i)
+                s.created = Date()
+                shares.append(s)
+                pruneAndSave()
+                return s
+            }
+            let token = randomToken(22)
+            let blobName = "\(token).png"
+            let dest = blobsDir.appendingPathComponent(blobName)
+            do {
+                try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                try pngData.write(to: dest, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+            } catch {
+                return nil
+            }
+            let label = width > 0 && height > 0 ? "이미지 (\(width)×\(height))" : "이미지"
+            let s = Share(token: token, paths: [], name: "image.png", isArchive: false, created: Date(),
+                          kind: "image", title: label, blobFile: blobName, contentHash: hash)
             shares.append(s)
             pruneAndSave()
             return s
@@ -317,22 +445,35 @@ func htmlEscape(_ s: String) -> String {
         .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
 }
 
+func remainingText(for s: Share) -> String {
+    let left = Int(s.expires.timeIntervalSinceNow)
+    return left >= 3600 ? "\(left / 3600)시간 남음" : "\(max(left / 60, 1))분 남음"
+}
+
 func indexPage() -> String {
     let fmt = ByteCountFormatter()
     var rows = ""
     for s in store.all() {
         var detail: String
-        if s.isArchive {
-            detail = s.paths.count == 1 ? "폴더" : "\(s.paths.count)개 항목"
-        } else {
-            let size = (try? FileManager.default.attributesOfItem(atPath: s.paths[0])[.size] as? NSNumber)?.int64Value
-            detail = size.map { fmt.string(fromByteCount: $0) } ?? "파일 없음"
+        switch s.resolvedKind {
+        case "text":
+            let size = store.blobURL(for: s).flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value }
+            detail = "텍스트" + (size.map { " · " + fmt.string(fromByteCount: $0) } ?? "")
+        case "image":
+            let size = store.blobURL(for: s).flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value }
+            detail = "이미지" + (size.map { " · " + fmt.string(fromByteCount: $0) } ?? "")
+        default:
+            if s.isArchive {
+                detail = s.paths.count == 1 ? "폴더" : "\(s.paths.count)개 항목"
+            } else {
+                let size = (try? FileManager.default.attributesOfItem(atPath: s.paths[0])[.size] as? NSNumber)?.int64Value
+                detail = size.map { fmt.string(fromByteCount: $0) } ?? "파일 없음"
+            }
         }
-        let left = Int(s.expires.timeIntervalSinceNow)
-        detail += " · " + (left >= 3600 ? "\(left / 3600)시간 남음" : "\(max(left / 60, 1))분 남음")
-        rows += "<li><a href=\"/s/\(s.token)/\(pctEncode(s.name))\">\(htmlEscape(s.name))</a><span>\(detail)</span></li>\n"
+        detail += " · " + remainingText(for: s)
+        rows += "<li><a href=\"/s/\(s.token)/\(pctEncode(s.name))\">\(htmlEscape(s.displayTitle))</a><span>\(htmlEscape(detail))</span></li>\n"
     }
-    if rows.isEmpty { rows = "<li class=\"empty\">아직 공유한 파일이 없습니다. 이 Mac의 Finder에서 파일을 복사해 보세요.</li>" }
+    if rows.isEmpty { rows = "<li class=\"empty\">아직 공유한 항목이 없습니다. 파일·이미지·텍스트를 복사해 보세요.</li>" }
     let host = htmlEscape(tailscale.identity?.host ?? Host.current().localizedName ?? "")
     return """
     <!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -340,16 +481,113 @@ func indexPage() -> String {
     <title>copypaste</title>
     <style>
     :root{color-scheme:light dark}
-    body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:640px;margin:48px auto;padding:0 16px}
+    body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:680px;margin:48px auto;padding:0 16px}
     h1{font-size:20px;margin:0}p{margin:4px 0 24px;opacity:.6;font-size:14px}
     ul{list-style:none;padding:0;margin:0}
     li{display:flex;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid color-mix(in srgb,currentColor 15%,transparent)}
     a{word-break:break-all;text-decoration:none;color:#0a84ff}a:hover{text-decoration:underline}
     span{flex:none;opacity:.6;font-size:14px}.empty{opacity:.6}
     </style></head><body>
-    <h1>copypaste</h1><p>\(host)에서 최근 복사한 파일</p>
+    <h1>copypaste</h1><p>\(host)에서 최근 복사한 항목</p>
     <ul>
     \(rows)</ul></body></html>
+    """
+}
+
+func textViewerPage(_ s: Share, _ bodyText: String, _ byteCount: Int64, _ nonce: String) -> String {
+    let fmt = ByteCountFormatter()
+    let meta = "텍스트 · \(fmt.string(fromByteCount: byteCount)) · \(remainingText(for: s))"
+    return """
+    <!doctype html><html lang="ko"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>\(htmlEscape(s.displayTitle)) — copypaste</title>
+    <style>
+    :root{color-scheme:light dark}
+    body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:820px;margin:36px auto;padding:0 16px}
+    .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+    .back{text-decoration:none;color:#0a84ff;font-size:14px}.back:hover{text-decoration:underline}
+    .meta{opacity:.6;font-size:14px;margin:4px 0 0}
+    .actions{display:flex;gap:8px;flex-wrap:wrap}
+    .btn{font:inherit;font-size:14px;padding:7px 14px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 20%,transparent);background:transparent;color:inherit;text-decoration:none;cursor:pointer}
+    .btn.primary{background:#0a84ff;border-color:#0a84ff;color:#fff}
+    .btn:hover{opacity:.85}
+    pre{margin:0;padding:16px;border-radius:10px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);background:color-mix(in srgb,currentColor 4%,transparent);font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;overflow-x:auto}
+    </style></head><body>
+    <div class="top">
+      <div><a class="back" href="/">← 목록</a><div class="meta">\(htmlEscape(meta))</div></div>
+      <div class="actions">
+        <button id="copyBtn" class="btn primary" type="button">텍스트 복사</button>
+        <a class="btn" href="?download=1">다운로드</a>
+        <a class="btn" href="?raw=1">원본</a>
+      </div>
+    </div>
+    <pre id="content">\(htmlEscape(bodyText))</pre>
+    <script nonce="\(nonce)">
+    document.getElementById('copyBtn').addEventListener('click', async function() {
+      var btn = this;
+      var text = document.getElementById('content').textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (e) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      var orig = btn.textContent;
+      btn.textContent = '복사됨 ✓';
+      setTimeout(function() { btn.textContent = orig; }, 1500);
+    });
+    </script></body></html>
+    """
+}
+
+func imageViewerPage(_ s: Share, _ byteCount: Int64, _ nonce: String) -> String {
+    let fmt = ByteCountFormatter()
+    let meta = "\(s.displayTitle) · \(fmt.string(fromByteCount: byteCount)) · \(remainingText(for: s))"
+    return """
+    <!doctype html><html lang="ko"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>\(htmlEscape(s.displayTitle)) — copypaste</title>
+    <style>
+    :root{color-scheme:light dark}
+    body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:960px;margin:36px auto;padding:0 16px}
+    .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+    .back{text-decoration:none;color:#0a84ff;font-size:14px}.back:hover{text-decoration:underline}
+    .meta{opacity:.6;font-size:14px;margin:4px 0 0}
+    .actions{display:flex;gap:8px;flex-wrap:wrap}
+    .btn{font:inherit;font-size:14px;padding:7px 14px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 20%,transparent);background:transparent;color:inherit;text-decoration:none;cursor:pointer}
+    .btn.primary{background:#0a84ff;border-color:#0a84ff;color:#fff}
+    .btn:hover{opacity:.85}
+    .frame{display:flex;justify-content:center;align-items:center;padding:16px;border-radius:10px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);background-image:linear-gradient(45deg,color-mix(in srgb,currentColor 7%,transparent) 25%,transparent 25%),linear-gradient(-45deg,color-mix(in srgb,currentColor 7%,transparent) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,color-mix(in srgb,currentColor 7%,transparent) 75%),linear-gradient(-45deg,transparent 75%,color-mix(in srgb,currentColor 7%,transparent) 75%);background-size:16px 16px;background-position:0 0,0 8px,8px -8px,-8px 0}
+    img{max-width:100%;max-height:75vh;height:auto;border-radius:4px;display:block}
+    </style></head><body>
+    <div class="top">
+      <div><a class="back" href="/">← 목록</a><div class="meta">\(htmlEscape(meta))</div></div>
+      <div class="actions">
+        <button id="copyImgBtn" class="btn primary" type="button">이미지 복사</button>
+        <a class="btn" href="?download=1">다운로드</a>
+        <a class="btn" href="?raw=1">원본</a>
+      </div>
+    </div>
+    <div class="frame"><img src="?raw=1" alt="\(htmlEscape(s.displayTitle))"></div>
+    <script nonce="\(nonce)">
+    document.getElementById('copyImgBtn').addEventListener('click', async function() {
+      var btn = this;
+      var orig = btn.textContent;
+      try {
+        var res = await fetch('?raw=1');
+        var blob = await res.blob();
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '복사됨 ✓';
+      } catch (e) {
+        btn.textContent = '우클릭으로 복사하세요';
+      }
+      setTimeout(function() { btn.textContent = orig; }, 1800);
+    });
+    </script></body></html>
     """
 }
 
@@ -414,19 +652,19 @@ final class Conn {
                completion: .contentProcessed { _ in self.c.cancel() })
     }
 
-    private func header(_ status: String, _ fields: [(String, String)]) -> Data {
+    private func header(_ status: String, _ fields: [(String, String)], csp: String = "default-src 'none'; style-src 'unsafe-inline'") -> Data {
         var s = "HTTP/1.1 \(status)\r\n"
         for (k, v) in fields + [("Connection", "close"), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "private, no-store"),
-                                     ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"),
+                                     ("Content-Security-Policy", csp),
                                      ("Referrer-Policy", "no-referrer")] {
             s += "\(k): \(v)\r\n"
         }
         return Data((s + "\r\n").utf8)
     }
 
-    private func text(_ status: String, _ body: String, type: String = "text/plain; charset=utf-8", headOnly: Bool = false) {
+    private func text(_ status: String, _ body: String, type: String = "text/plain; charset=utf-8", headOnly: Bool = false, csp: String = "default-src 'none'; style-src 'unsafe-inline'") {
         let b = Data(body.utf8)
-        var d = header(status, [("Content-Type", type), ("Content-Length", "\(b.count)")])
+        var d = header(status, [("Content-Type", type), ("Content-Length", "\(b.count)")], csp: csp)
         if !headOnly { d.append(b) }
         send(d) { self.close() }
     }
@@ -456,7 +694,14 @@ final class Conn {
             return text("403 Forbidden", "이 기기의 소유 계정으로 Tailscale을 통해서만 접근할 수 있습니다.\n", headOnly: headOnly)
         }
 
-        let path = String(parts[1].split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
+        let targetParts = parts[1].split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let path = String(targetParts[0])
+        let query = targetParts.count > 1 ? String(targetParts[1]) : ""
+        let queryItems = Set(query.split(separator: "&").map(String.init))
+        let wantRaw = queryItems.contains("raw=1")
+        let wantDownload = queryItems.contains("download=1")
+        let acceptsHTML = (headers["accept"] ?? "").lowercased().contains("text/html")
+
         var comps = path.split(separator: "/").map(String.init)
         // 3) tailscale serve가 붙이는 비밀 경로로 들어온 요청만 받는다 -> 로컬 포트로 직접 온 요청 차단
         guard comps.first == upstreamSecret else {
@@ -469,6 +714,41 @@ final class Conn {
         guard comps.count >= 2, comps[0] == "s", let share = store.get(comps[1]) else {
             return text("404 Not Found", "링크가 없거나 만료되었습니다.\n", headOnly: headOnly)
         }
+        let peer = (headers["x-forwarded-for"] ?? "?").filter { $0.isHexDigit || ".:, ".contains($0) }.prefix(64)
+        what = "\(share.displayTitle) <- \(peer)"
+
+        let kind = share.resolvedKind
+        if kind == "text" || kind == "image" {
+            guard let blobURL = store.blobURL(for: share), FileManager.default.fileExists(atPath: blobURL.path),
+                  let size = (try? FileManager.default.attributesOfItem(atPath: blobURL.path)[.size] as? NSNumber)?.int64Value else {
+                return text("404 Not Found", "링크가 없거나 만료되었습니다.\n", headOnly: headOnly)
+            }
+            if !headOnly { log("열람/다운로드: \(what)") }
+            let disposition: (String, String)? = wantDownload
+                ? ("Content-Disposition", "attachment; filename*=UTF-8''\(pctEncode(share.name))")
+                : nil
+            if kind == "text" {
+                if !wantRaw && !wantDownload && acceptsHTML {
+                    guard let data = try? Data(contentsOf: blobURL) else {
+                        return text("500 Internal Server Error", "내용을 읽지 못했습니다.\n", headOnly: headOnly)
+                    }
+                    let nonce = randomToken(24)
+                    let html = textViewerPage(share, String(decoding: data, as: UTF8.self), size, nonce)
+                    return text("200 OK", html, type: "text/html; charset=utf-8", headOnly: headOnly,
+                                csp: "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-\(nonce)'")
+                }
+                return sendFile(blobURL.path, disposition, headers["range"], headOnly, contentType: "text/plain; charset=utf-8")
+            } else {
+                if !wantRaw && !wantDownload && acceptsHTML {
+                    let nonce = randomToken(24)
+                    let html = imageViewerPage(share, size, nonce)
+                    return text("200 OK", html, type: "text/html; charset=utf-8", headOnly: headOnly,
+                                csp: "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; script-src 'nonce-\(nonce)'")
+                }
+                return sendFile(blobURL.path, disposition, headers["range"], headOnly, contentType: "image/png")
+            }
+        }
+
         // 복사한 뒤에 경로가 민감한 곳을 가리키도록 바뀌었을 수 있으므로(심볼릭 링크 등) 보낼 때 다시 확인한다.
         guard !share.paths.contains(where: isSensitive) else {
             return text("404 Not Found", "링크가 없거나 만료되었습니다.\n", headOnly: headOnly)
@@ -476,8 +756,6 @@ final class Conn {
         guard share.paths.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) else {
             return text("404 Not Found", "원본 파일이 이동되었거나 삭제되었습니다.\n", headOnly: headOnly)
         }
-        let peer = (headers["x-forwarded-for"] ?? "?").filter { $0.isHexDigit || ".:, ".contains($0) }.prefix(64)
-        what = "\(share.name) <- \(peer)"
         if !headOnly { log("다운로드 시작: \(what)") }
         let disposition = ("Content-Disposition", "attachment; filename*=UTF-8''\(pctEncode(share.name))")
         if share.isArchive {
@@ -487,7 +765,7 @@ final class Conn {
         }
     }
 
-    private func sendFile(_ path: String, _ disposition: (String, String), _ range: String?, _ headOnly: Bool) {
+    private func sendFile(_ path: String, _ disposition: (String, String)?, _ range: String?, _ headOnly: Bool, contentType: String = "application/octet-stream") {
         guard let fh = FileHandle(forReadingAtPath: path),
               let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value else {
             return text("403 Forbidden", "파일을 읽을 수 없습니다. 이 Mac에서 copypaste의 폴더 접근 권한을 확인하세요.\n", headOnly: headOnly)
@@ -514,8 +792,9 @@ final class Conn {
             }
         }
         let length = size == 0 ? 0 : end - start + 1
-        var fields = [("Content-Type", "application/octet-stream"), ("Content-Length", "\(length)"),
-                      ("Accept-Ranges", "bytes"), disposition]
+        var fields = [("Content-Type", contentType), ("Content-Length", "\(length)"),
+                      ("Accept-Ranges", "bytes")]
+        if let disposition { fields.append(disposition) }
         if partial { fields.append(("Content-Range", "bytes \(start)-\(end)/\(size)")) }
         send(header(partial ? "206 Partial Content" : "200 OK", fields)) {
             if headOnly || length == 0 { try? fh.close(); return self.close() }
@@ -800,7 +1079,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(true, forKey: "didFirstRun")
         launchAtLogin = true
         _ = alert("Copypaste가 메뉴 막대에서 실행 중입니다",
-                  "Finder에서 파일을 복사(⌘C)하면 같은 Tailscale 계정의 기기에서만 열리는 다운로드 링크가 클립보드에 함께 들어갑니다.\n\n화면 위쪽 메뉴 막대의 링크 아이콘에서 일시 정지, 자동 실행, 제거를 할 수 있습니다.")
+                  "파일·이미지·텍스트를 복사(⌘C)하면 같은 Tailscale 계정의 기기에서만 열리는 공유 링크가 자동으로 만들어집니다.\n\n• 파일·이미지: 원본은 유지되고 텍스트 칸에 붙여넣으면 링크가 들어갑니다.\n• 텍스트: 원본 클립보드는 그대로 두고, 메뉴 막대의 최근 공유와 공유 목록 페이지에 링크가 등록됩니다.")
     }
 
     func refreshIcon() {
@@ -812,6 +1091,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "copypaste")
     }
 
+    func flashCopiedIcon() {
+        setIcon("checkmark.circle.fill")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.refreshIcon() }
+    }
+
+    func isOwnShareLink(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = tailscale.identity else { return false }
+        let prefix = "https://\(id.host):\(publicPort)/"
+        return trimmed.lowercased().hasPrefix(prefix.lowercased())
+    }
+
     func checkPasteboard() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChange else { return }
@@ -820,57 +1111,145 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !paused, let items = pb.pasteboardItems, !items.isEmpty else { return }
         let allTypes = Set(items.flatMap { $0.types.map(\.rawValue) })
         // 우리가 이미 처리한 것, 비밀번호 관리자 등이 "기록하지 말라"고 표시한 것은 건드리지 않는다.
-        if allTypes.contains(markerType.rawValue) || allTypes.contains(where: { $0.hasPrefix("org.nspasteboard.") }) { return }
+        if allTypes.contains(markerType.rawValue) ||
+            allTypes.contains(where: { $0.hasPrefix("org.nspasteboard.") || $0.hasPrefix("com.agilebits.") }) {
+            return
+        }
 
-        // 모든 항목이 파일일 때만(= 순수한 파일 복사) 처리한다. 텍스트·이미지 복사는 그대로 둔다.
+        // 1) 순수한 파일 복사: 모든 항목이 fileURL을 가짐
         var paths: [String] = []
+        var allFiles = true
         for it in items {
-            guard let s = it.string(forType: .fileURL), let u = URL(string: s), u.isFileURL,
-                  let p = (u as NSURL).filePathURL?.standardizedFileURL.path else { return }
-            paths.append(p)
-        }
-        log("파일 복사 감지: \(paths.count)개")
-        if let blocked = paths.first(where: isSensitive) {
-            return log("민감한 경로라 공유하지 않음: \((blocked as NSString).lastPathComponent)")
-        }
-        if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
-
-        // 파일 정보는 그대로 두고 텍스트만 링크로 바꾼다.
-        // -> Finder에 붙여넣으면 파일, 텍스트 칸에 붙여넣으면 링크.
-        // 원본 데이터를 하나라도 읽지 못하면 클립보드를 건드리지 않는다.
-        let textTypes: Set<String> = ["public.utf8-plain-text", "public.utf16-plain-text",
-                                      "public.utf16-external-plain-text", "NSStringPboardType"]
-        var copied: [[(NSPasteboard.PasteboardType, Data)]] = []
-        for it in items {
-            var one: [(NSPasteboard.PasteboardType, Data)] = []
-            for t in it.types where !textTypes.contains(t.rawValue) {
-                guard let d = it.data(forType: t) else { return log("클립보드 형식 \(t.rawValue)을 읽지 못해 그대로 둠") }
-                one.append((t, d))
+            if let s = it.string(forType: .fileURL), let u = URL(string: s), u.isFileURL,
+               let p = (u as NSURL).filePathURL?.standardizedFileURL.path {
+                paths.append(p)
+            } else {
+                allFiles = false
+                break
             }
-            copied.append(one)
         }
-        // 읽는 사이에 사용자가 다른 것을 복사했다면 덮어쓰지 않는다.
-        guard pb.changeCount == seen else { return log("읽는 사이 클립보드가 바뀌어 건드리지 않음") }
-
-        let share = store.add(paths: paths)
-        guard let url = link(for: share) else { return }
-        var rebuilt: [NSPasteboardItem] = []
-        for (i, one) in copied.enumerated() {
-            let n = NSPasteboardItem()
-            for (t, d) in one { n.setData(d, forType: t) }
-            if i == 0 {
-                n.setString(url, forType: .string)
-                n.setString("1", forType: markerType)
+        if allFiles && !paths.isEmpty {
+            log("파일 복사 감지: \(paths.count)개")
+            if let blocked = paths.first(where: isSensitive) {
+                return log("민감한 경로라 공유하지 않음: \((blocked as NSString).lastPathComponent)")
             }
-            rebuilt.append(n)
-        }
-        pb.clearContents()
-        pb.writeObjects(rebuilt)
-        lastChange = pb.changeCount
-        log("공유: \(share.name)")
+            if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
 
-        setIcon("checkmark.circle.fill")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.refreshIcon() }
+            // 파일 정보는 그대로 두고 텍스트만 링크로 바꾼다.
+            // -> Finder에 붙여넣으면 파일, 텍스트 칸에 붙여넣으면 링크.
+            // 원본 데이터를 하나라도 읽지 못하면 클립보드를 건드리지 않는다.
+            let textTypes: Set<String> = ["public.utf8-plain-text", "public.utf16-plain-text",
+                                          "public.utf16-external-plain-text", "NSStringPboardType"]
+            var copied: [[(NSPasteboard.PasteboardType, Data)]] = []
+            for it in items {
+                var one: [(NSPasteboard.PasteboardType, Data)] = []
+                for t in it.types where !textTypes.contains(t.rawValue) {
+                    guard let d = it.data(forType: t) else { return log("클립보드 형식 \(t.rawValue)을 읽지 못해 그대로 둠") }
+                    one.append((t, d))
+                }
+                copied.append(one)
+            }
+            guard pb.changeCount == seen else { return log("읽는 사이 클립보드가 바뀌어 건드리지 않음") }
+
+            let share = store.add(paths: paths)
+            guard let url = link(for: share) else { return }
+            var rebuilt: [NSPasteboardItem] = []
+            for (i, one) in copied.enumerated() {
+                let n = NSPasteboardItem()
+                for (t, d) in one { n.setData(d, forType: t) }
+                if i == 0 {
+                    n.setString(url, forType: .string)
+                    n.setString("1", forType: markerType)
+                }
+                rebuilt.append(n)
+            }
+            pb.clearContents()
+            pb.writeObjects(rebuilt)
+            lastChange = pb.changeCount
+            log("공유: \(share.name)")
+            flashCopiedIcon()
+            return
+        }
+
+        let plainText = pb.string(forType: .string)
+        let hasNonEmptyText = plainText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasRtf = allTypes.contains("public.rtf") || allTypes.contains("com.apple.flat-rtfd")
+
+        // 2) 이미지 복사: PNG 또는 TIFF가 있고 서식 텍스트/일반 텍스트 복사가 아닌 경우
+        if !hasRtf && !hasNonEmptyText && (allTypes.contains("public.png") || allTypes.contains("public.tiff")) {
+            var pngData: Data? = pb.data(forType: .png)
+            var width = 0
+            var height = 0
+            if let d = pngData, let rep = NSBitmapImageRep(data: d) {
+                width = rep.pixelsWide
+                height = rep.pixelsHigh
+            } else if let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff),
+                      let converted = rep.representation(using: .png, properties: [:]) {
+                pngData = converted
+                width = rep.pixelsWide
+                height = rep.pixelsHigh
+            }
+            guard let imgData = pngData, !imgData.isEmpty else { return }
+            if imgData.count > maxImageShareBytes {
+                return log("이미지가 너무 커서 공유하지 않음 (\(imgData.count) bytes)")
+            }
+            if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
+            guard pb.changeCount == seen else { return }
+
+            guard let share = store.addImage(imgData, width: width, height: height),
+                  let url = link(for: share) else { return }
+
+            // 원본 이미지 데이터는 모두 유지하고 텍스트 슬롯에만 링크를 덧붙인다.
+            let textTypes: Set<String> = ["public.utf8-plain-text", "public.utf16-plain-text",
+                                          "public.utf16-external-plain-text", "NSStringPboardType"]
+            var copied: [[(NSPasteboard.PasteboardType, Data)]] = []
+            var canRewrite = true
+            for it in items {
+                var one: [(NSPasteboard.PasteboardType, Data)] = []
+                for t in it.types where !textTypes.contains(t.rawValue) {
+                    guard let d = it.data(forType: t) else {
+                        canRewrite = false
+                        break
+                    }
+                    one.append((t, d))
+                }
+                if !canRewrite { break }
+                copied.append(one)
+            }
+
+            if canRewrite && pb.changeCount == seen {
+                var rebuilt: [NSPasteboardItem] = []
+                for (i, one) in copied.enumerated() {
+                    let n = NSPasteboardItem()
+                    for (t, d) in one { n.setData(d, forType: t) }
+                    if i == 0 {
+                        n.setString(url, forType: .string)
+                        n.setString("1", forType: markerType)
+                    }
+                    rebuilt.append(n)
+                }
+                pb.clearContents()
+                pb.writeObjects(rebuilt)
+                lastChange = pb.changeCount
+            }
+            log("공유: \(share.displayTitle)")
+            flashCopiedIcon()
+            return
+        }
+
+        // 3) 텍스트 복사: 원본 클립보드는 그대로 유지하고 공유 목록·메뉴에 링크만 자동 등록한다.
+        if let txt = plainText, hasNonEmptyText {
+            if isOwnShareLink(txt) { return }
+            if isSensitiveText(txt) { return log("민감한 텍스트라 공유하지 않음") }
+            if txt.utf8.count > maxTextShareBytes {
+                return log("텍스트가 너무 커서 공유하지 않음 (\(txt.utf8.count) bytes)")
+            }
+            if let problem = tailscale.problem { return log("링크를 만들지 않음: \(problem)") }
+            guard pb.changeCount == seen else { return }
+            guard let share = store.addText(txt) else { return }
+            log("공유: \(share.displayTitle)")
+            flashCopiedIcon()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -884,11 +1263,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         let shares = store.all().prefix(8)
         if shares.isEmpty {
-            menu.addItem(withTitle: "Finder에서 파일을 복사하면 링크가 만들어집니다", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "파일·이미지·텍스트를 복사하면 링크가 만들어집니다", action: nil, keyEquivalent: "")
         } else {
             menu.addItem(withTitle: "최근 공유 (누르면 링크만 복사)", action: nil, keyEquivalent: "")
             for s in shares {
-                let it = menu.addItem(withTitle: s.name, action: #selector(copyLink(_:)), keyEquivalent: "")
+                let it = menu.addItem(withTitle: s.displayTitle, action: #selector(copyLink(_:)), keyEquivalent: "")
                 it.target = self
                 it.representedObject = s.token
             }

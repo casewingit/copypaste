@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to use v<VERSION>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=$TAG version=$VERSION"
+
+  build-macos:
+    name: Build macOS DMG
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync VERSION with release tag
+        run: printf '%s\n' "${{ needs.meta.outputs.version }}" > VERSION
+      - name: Build Copypaste.app and DMG
+        run: |
+          bash build.sh
+          bash scripts/make-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/Copypaste-${{ needs.meta.outputs.version }}.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installer & Portable
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync VERSION with release tag
+        shell: pwsh
+        run: Set-Content -Path VERSION -Value "${{ needs.meta.outputs.version }}" -NoNewline
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build, test, and package Windows artifacts
+        shell: pwsh
+        run: pwsh -File windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/Copypaste-${{ needs.meta.outputs.version }}-windows-setup.exe
+            dist/Copypaste-${{ needs.meta.outputs.version }}-windows.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and release notes
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          cd release-assets
+          sha256sum "Copypaste-${VERSION}.dmg" \
+            "Copypaste-${VERSION}-windows-setup.exe" \
+            "Copypaste-${VERSION}-windows.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > ../release-notes.md <<EOF
+          ## 다운로드
+
+          - **macOS** (Apple Silicon · Intel, macOS 13+): \`Copypaste-${VERSION}.dmg\`
+          - **Windows 설치 프로그램** (Windows 10/11, 관리자 권한 불필요): \`Copypaste-${VERSION}-windows-setup.exe\`
+          - **Windows 포터블** (단일 실행 파일): \`Copypaste-${VERSION}-windows.zip\`
+
+          ## SHA-256
+
+          \`\`\`
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+          EOF
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          ASSETS=(
+            "release-assets/Copypaste-${VERSION}.dmg"
+            "release-assets/Copypaste-${VERSION}-windows-setup.exe"
+            "release-assets/Copypaste-${VERSION}-windows.zip"
+            "release-assets/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${ASSETS[@]}"
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --notes-file release-notes.md \
+              "${ASSETS[@]}"
+          fi
