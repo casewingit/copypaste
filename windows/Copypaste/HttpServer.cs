@@ -914,6 +914,7 @@ namespace Copypaste
             private readonly Stream _inner;
             private readonly byte[] _buffer = new byte[65536];
             private int _count;
+            private long _position;
             private bool _finished;
 
             public ChunkedEncodingStream(Stream inner)
@@ -924,15 +925,16 @@ namespace Copypaste
             public override bool CanRead { get { return false; } }
             public override bool CanSeek { get { return false; } }
             public override bool CanWrite { get { return true; } }
-            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Length { get { return _position; } }
             public override long Position
             {
-                get { throw new NotSupportedException(); }
+                get { return _position; }
                 set { throw new NotSupportedException(); }
             }
 
             public override void Write(byte[] buffer, int offset, int count)
             {
+                _position += count;
                 while (count > 0)
                 {
                     var space = _buffer.Length - _count;
