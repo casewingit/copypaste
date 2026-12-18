@@ -22,6 +22,7 @@ namespace Copypaste.Tests
             Run("TailscaleJson", TestTailscaleJson);
             Run("HttpServerIntegration", TestHttpServerIntegration);
             Run("TrayIcons", TestTrayIcons);
+            Run("Updater", TestUpdater);
 
             Console.WriteLine();
             Console.WriteLine("Result: {0} passed, {1} failed", _passed, _failed);
@@ -589,6 +590,46 @@ namespace Copypaste.Tests
                     Assert(icon != null && icon.Width > 0 && icon.Height > 0, "icon created for " + kind);
                 }
             }
+        }
+
+        private static void TestUpdater()
+        {
+            Assert(Updater.IsNewerVersion("1.3.1", "1.3.0"), "patch bump is newer");
+            Assert(Updater.IsNewerVersion("v2.0.0", "1.9.9"), "major bump is newer");
+            Assert(!Updater.IsNewerVersion("1.3.0", "1.3.0"), "same version not newer");
+            Assert(!Updater.IsNewerVersion("1.2.9", "1.3.0"), "older version not newer");
+            Assert(!Updater.IsNewerVersion("1.4.0", "dev"), "dev build skips update");
+
+            var sums = "0566a668a3715c344606458c90a3c98c1f191baaf13a83b5d8c399033f7f9e03  Copypaste-1.3.1-windows-setup.exe\n" +
+                       "29a0db934f33536597d9d805f5b9a4da6ceb235566543a6c61d9e5ff9ac2b023 *Copypaste-1.3.1-windows.zip\n";
+            AssertEqual(
+                "0566a668a3715c344606458c90a3c98c1f191baaf13a83b5d8c399033f7f9e03",
+                Updater.ParseSha256Sums(sums, "Copypaste-1.3.1-windows-setup.exe"),
+                "parse setup sha256");
+            AssertEqual(
+                "29a0db934f33536597d9d805f5b9a4da6ceb235566543a6c61d9e5ff9ac2b023",
+                Updater.ParseSha256Sums(sums, "Copypaste-1.3.1-windows.zip"),
+                "parse zip sha256 with star");
+
+            var releaseJson = @"{
+                ""tag_name"": ""v1.4.0"",
+                ""html_url"": ""https://github.com/casewingit/copypaste/releases/tag/v1.4.0"",
+                ""assets"": [
+                    { ""name"": ""Copypaste-1.4.0-windows-setup.exe"", ""browser_download_url"": ""https://github.com/casewingit/copypaste/releases/download/v1.4.0/Copypaste-1.4.0-windows-setup.exe"" },
+                    { ""name"": ""Copypaste-1.4.0-windows.zip"", ""browser_download_url"": ""https://github.com/casewingit/copypaste/releases/download/v1.4.0/Copypaste-1.4.0-windows.zip"" },
+                    { ""name"": ""SHA256SUMS.txt"", ""browser_download_url"": ""https://github.com/casewingit/copypaste/releases/download/v1.4.0/SHA256SUMS.txt"" }
+                ]
+            }";
+            UpdateInfo installedInfo;
+            Assert(Updater.TryParseLatestRelease(releaseJson, true, out installedInfo), "parse release for installed copy");
+            AssertEqual("1.4.0", installedInfo.Version, "parsed version");
+            Assert(installedInfo.IsInstaller, "installed copy prefers setup.exe");
+            AssertEqual("Copypaste-1.4.0-windows-setup.exe", installedInfo.AssetName, "setup asset name");
+
+            UpdateInfo portableInfo;
+            Assert(Updater.TryParseLatestRelease(releaseJson, false, out portableInfo), "parse release for portable copy");
+            Assert(!portableInfo.IsInstaller, "portable copy prefers zip");
+            AssertEqual("Copypaste-1.4.0-windows.zip", portableInfo.AssetName, "zip asset name");
         }
     }
 }

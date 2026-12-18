@@ -112,6 +112,23 @@ namespace Copypaste
                         var rawHeader = ReadRequestHeader(stream, out leftoverBody);
                         if (rawHeader == null) return;
                         HandleRequest(stream, rawHeader, leftoverBody);
+                        // 응답(예: 413/403)을 보낸 뒤 TCP RST 없이 클라이언트가 응답을 끝까지 읽도록 우아하게 종료한다.
+                        try
+                        {
+                            client.Client.Shutdown(SocketShutdown.Send);
+                            client.ReceiveTimeout = 200;
+                            var drain = new byte[4096];
+                            var drained = 0;
+                            while (drained < 524288)
+                            {
+                                var n = stream.Read(drain, 0, drain.Length);
+                                if (n <= 0) break;
+                                drained += n;
+                            }
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
             }

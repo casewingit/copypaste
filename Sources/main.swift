@@ -459,6 +459,300 @@ final class Tailscale {
 
 let tailscale = Tailscale()
 
+// MARK: - 자동 업데이트 확인 및 설치
+
+let githubRepo = "casewingit/copypaste"
+let releaseDownloadPrefix = "https://github.com/\(githubRepo)/releases/download/"
+
+struct UpdateInfo {
+    var version: String
+    var releaseURL: URL
+    var dmgURL: URL?
+    var dmgName: String?
+    var sumsURL: URL?
+}
+
+func parseSemVer(_ v: String) -> [Int] {
+    var s = v.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+    if let dash = s.firstIndex(of: "-") { s = String(s[..<dash]) }
+    let parts = s.split(separator: ".").compactMap { Int($0) }
+    return parts.isEmpty ? [0, 0, 0] : parts
+}
+
+func isNewerVersion(_ candidate: String, than current: String) -> Bool {
+    if current == "dev" { return false }
+    let a = parseSemVer(candidate)
+    let b = parseSemVer(current)
+    let count = max(a.count, b.count)
+    for i in 0..<count {
+        let av = i < a.count ? a[i] : 0
+        let bv = i < b.count ? b[i] : 0
+        if av != bv { return av > bv }
+    }
+    return false
+}
+
+func parseSha256Sums(_ text: String, filename: String) -> String? {
+    for rawLine in text.split(whereSeparator: \.isNewline) {
+        let parts = rawLine.split(whereSeparator: \.isWhitespace)
+        guard parts.count >= 2 else { continue }
+        let hash = String(parts[0]).lowercased()
+        let name = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+        if name.lowercased() == filename.lowercased(), hash.count == 64 {
+            return hash
+        }
+    }
+    return nil
+}
+
+final class Updater {
+    private let lock = NSLock()
+    private var _available: UpdateInfo?
+    private var _busy = false
+    var available: UpdateInfo? { lock.lock(); defer { lock.unlock() }; return _available }
+    var busy: Bool { lock.lock(); defer { lock.unlock() }; return _busy }
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    func startPeriodicChecks() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
+            self.check(manual: false)
+            self.scheduleNext()
+        }
+    }
+
+    private func scheduleNext() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 21600) { // 6시간마다
+            self.check(manual: false)
+            self.scheduleNext()
+        }
+    }
+
+    func check(manual: Bool) {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(githubRepo)/releases/latest") else { return }
+        var req = URLRequest(url: apiURL)
+        req.setValue("Copypaste/\(appVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+
+        session.dataTask(with: req) { data, resp, err in
+            guard err == nil,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data,
+                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = j["tag_name"] as? String else {
+                if manual {
+                    DispatchQueue.main.async {
+                        let r = delegate.alert(
+                            "업데이트를 확인할 수 없습니다",
+                            "GitHub Releases에 연결하지 못했습니다. 네트워크 상태를 확인하거나 릴리스 페이지에서 직접 확인해 주세요.",
+                            buttons: ["릴리스 페이지 열기", "닫기"])
+                        if r == .alertFirstButtonReturn, let u = URL(string: "https://github.com/\(githubRepo)/releases/latest") {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+                }
+                return
+            }
+
+            let ver = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
+            let htmlStr = (j["html_url"] as? String) ?? "https://github.com/\(githubRepo)/releases/latest"
+            guard let releaseURL = URL(string: htmlStr) else { return }
+
+            var dmgURL: URL?
+            var dmgName: String?
+            var sumsURL: URL?
+            if let assets = j["assets"] as? [[String: Any]] {
+                for a in assets {
+                    guard let name = a["name"] as? String,
+                          let dl = a["browser_download_url"] as? String,
+                          dl.hasPrefix(releaseDownloadPrefix),
+                          let u = URL(string: dl) else { continue }
+                    if name.lowercased().hasSuffix(".dmg") {
+                        dmgURL = u
+                        dmgName = name
+                    } else if name.lowercased() == "sha256sums.txt" {
+                        sumsURL = u
+                    }
+                }
+            }
+
+            if isNewerVersion(ver, than: appVersion) {
+                let info = UpdateInfo(version: ver, releaseURL: releaseURL, dmgURL: dmgURL, dmgName: dmgName, sumsURL: sumsURL)
+                self.lock.lock(); self._available = info; self.lock.unlock()
+                log("새 버전 발견: v\(ver)")
+                if manual {
+                    DispatchQueue.main.async { self.promptAndInstall(info) }
+                }
+            } else {
+                self.lock.lock(); self._available = nil; self.lock.unlock()
+                if manual {
+                    DispatchQueue.main.async {
+                        _ = delegate.alert("최신 버전입니다", "현재 최신 버전(v\(appVersion))을 사용 중입니다.")
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    func promptAndInstall(_ info: UpdateInfo) {
+        let r = delegate.alert(
+            "새 버전(v\(info.version))이 있습니다",
+            "현재 버전은 v\(appVersion)입니다. 지금 v\(info.version)으로 업데이트할까요?",
+            buttons: ["업데이트", "릴리스 페이지 열기", "취소"])
+        if r == .alertFirstButtonReturn {
+            install(info)
+        } else if r == .alertSecondButtonReturn {
+            NSWorkspace.shared.open(info.releaseURL)
+        }
+    }
+
+    func install(_ info: UpdateInfo) {
+        guard let dmgURL = info.dmgURL, let dmgName = info.dmgName else {
+            NSWorkspace.shared.open(info.releaseURL)
+            return
+        }
+        lock.lock()
+        if _busy { lock.unlock(); return }
+        _busy = true
+        lock.unlock()
+
+        DispatchQueue.global().async {
+            let errMsg = self.performInstall(info: info, dmgURL: dmgURL, dmgName: dmgName)
+            self.lock.lock(); self._busy = false; self.lock.unlock()
+            if let errMsg {
+                log("업데이트 실패: \(errMsg)")
+                DispatchQueue.main.async {
+                    let r = delegate.alert(
+                        "업데이트를 완료하지 못했습니다",
+                        "\(errMsg)\n\n릴리스 페이지에서 직접 다운로드할 수 있습니다.",
+                        buttons: ["릴리스 페이지 열기", "닫기"])
+                    if r == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(info.releaseURL)
+                    }
+                }
+            }
+        }
+    }
+
+    private func downloadSync(_ url: URL) -> Data? {
+        var req = URLRequest(url: url)
+        req.setValue("Copypaste/\(appVersion)", forHTTPHeaderField: "User-Agent")
+        let sem = DispatchSemaphore(value: 0)
+        var result: Data?
+        session.dataTask(with: req) { data, resp, err in
+            if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                result = data
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 120)
+        return result
+    }
+
+    private func runTool(_ path: String, _ args: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        do { try p.run() } catch { return (-1, "") }
+        let d = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: d, as: UTF8.self))
+    }
+
+    private func performInstall(info: UpdateInfo, dmgURL: URL, dmgName: String) -> String? {
+        guard let dmgData = downloadSync(dmgURL), !dmgData.isEmpty else {
+            return "설치 파일(\(dmgName)) 다운로드에 실패했습니다."
+        }
+        if let sumsURL = info.sumsURL, let sumsData = downloadSync(sumsURL) {
+            let sumsText = String(decoding: sumsData, as: UTF8.self)
+            if let expected = parseSha256Sums(sumsText, filename: dmgName) {
+                let actual = sha256Hex(dmgData)
+                guard actual == expected else {
+                    return "다운로드 파일의 SHA-256 검증에 실패했습니다."
+                }
+            }
+        }
+
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("copypaste-update-\(randomToken(8))")
+        do { try fm.createDirectory(at: work, withIntermediateDirectories: true) } catch {
+            return "임시 폴더를 만들지 못했습니다."
+        }
+        let dmgPath = work.appendingPathComponent(dmgName)
+        do { try dmgData.write(to: dmgPath) } catch {
+            return "설치 파일을 저장하지 못했습니다."
+        }
+
+        let currentApp = Bundle.main.bundleURL
+        let parentDir = currentApp.deletingLastPathComponent()
+        // 앱 폴더에 쓰기 권한이 없으면 DMG를 열어 수동으로 끌어다 놓게 한다.
+        guard currentApp.pathExtension == "app", fm.isWritableFile(atPath: parentDir.path) else {
+            DispatchQueue.main.async { NSWorkspace.shared.open(dmgPath) }
+            return nil
+        }
+
+        let (ac, attachOut) = runTool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-noverify", dmgPath.path])
+        guard ac == 0 else {
+            try? fm.removeItem(at: work)
+            return "디스크 이미지를 열지 못했습니다."
+        }
+        let mountLine = attachOut.split(whereSeparator: \.isNewline).reversed().first { $0.contains("/Volumes/") }
+        let mountPath = mountLine?.split(separator: "\t").last.map { String($0).trimmingCharacters(in: .whitespaces) }
+        defer {
+            if let mp = mountPath { _ = runTool("/usr/bin/hdiutil", ["detach", "-quiet", mp]) }
+            try? fm.removeItem(at: work)
+        }
+        guard let mountPath else { return "마운트된 볼륨을 찾지 못했습니다." }
+
+        let srcApp = URL(fileURLWithPath: mountPath).appendingPathComponent("Copypaste.app")
+        guard fm.fileExists(atPath: srcApp.path) else { return "디스크 이미지에서 Copypaste.app을 찾지 못했습니다." }
+
+        let (vc, _) = runTool("/usr/bin/codesign", ["--verify", "--strict", srcApp.path])
+        guard vc == 0 else { return "새 앱의 코드 서명 검증에 실패했습니다." }
+
+        let staged = parentDir.appendingPathComponent(".Copypaste-update-\(randomToken(6)).app")
+        let backup = parentDir.appendingPathComponent(".Copypaste-backup-\(randomToken(6)).app")
+        do {
+            try fm.copyItem(at: srcApp, to: staged)
+            _ = runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.path])
+            try fm.moveItem(at: currentApp, to: backup)
+            do {
+                try fm.moveItem(at: staged, to: currentApp)
+            } catch {
+                try? fm.moveItem(at: backup, to: currentApp)
+                try? fm.removeItem(at: staged)
+                return "새 버전으로 교체하지 못했습니다: \(error.localizedDescription)"
+            }
+            try? fm.removeItem(at: backup)
+        } catch {
+            try? fm.removeItem(at: staged)
+            return "새 버전을 복사하지 못했습니다: \(error.localizedDescription)"
+        }
+
+        log("v\(info.version) 업데이트 설치 완료, 새 버전으로 재시작함")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-n", currentApp.path]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        return nil
+    }
+}
+
+let updater = Updater()
+
 let syncSession: URLSession = {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.timeoutIntervalForRequest = 4
@@ -1089,6 +1383,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         u.tolerance = 2
         RunLoop.main.add(u, forMode: .common)
 
+        updater.startPeriodicChecks()
         firstRunSetup()
     }
 
@@ -1504,6 +1799,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.target = self
         login.state = launchAtLogin ? .on : .off
         menu.addItem(withTitle: "Copypaste 제거…", action: #selector(uninstall), keyEquivalent: "").target = self
+        if updater.busy {
+            menu.addItem(withTitle: "업데이트 다운로드 중…", action: nil, keyEquivalent: "")
+        } else if let avail = updater.available {
+            menu.addItem(withTitle: "업데이트 가능 (v\(avail.version) 설치…)", action: #selector(installUpdate), keyEquivalent: "").target = self
+        } else {
+            menu.addItem(withTitle: "업데이트 확인…", action: #selector(checkUpdates), keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "버전 \(appVersion)", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "종료", action: #selector(quit), keyEquivalent: "q").target = self
@@ -1527,6 +1829,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openIndex() {
         guard let id = tailscale.identity, let u = URL(string: "https://\(id.host):\(publicPort)/") else { return }
         NSWorkspace.shared.open(u)
+    }
+
+    @objc func checkUpdates() { updater.check(manual: true) }
+
+    @objc func installUpdate() {
+        if let avail = updater.available { updater.promptAndInstall(avail) }
+        else { updater.check(manual: true) }
     }
 
     @objc func toggleLogin() { launchAtLogin.toggle() }

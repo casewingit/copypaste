@@ -164,6 +164,7 @@ namespace Copypaste
         private TailscaleClient _tailscale;
         private HttpServer _server;
         private ClipboardWatcher _watcher;
+        private Updater _updater;
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _menu;
         private Control _uiControl;
@@ -235,11 +236,13 @@ namespace Copypaste
             };
 
             _watcher = new ClipboardWatcher(_store, _tailscale, () => FlashIcon(TrayIconKind.Copied), () => FlashIcon(TrayIconKind.Received));
+            _updater = new Updater(InvokeOnUi, () => ExitThread());
             _tailscale.StatusChanged += () => InvokeOnUi(RefreshIcon);
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
             RefreshIcon();
             _tailscale.Start();
+            _updater.StartPeriodicChecks();
             FirstRunSetup();
 
             return true;
@@ -427,6 +430,30 @@ namespace Copypaste
             uninstallItem.Click += (s, e) => Uninstall();
             _menu.Items.Add(uninstallItem);
 
+            if (_updater != null && _updater.Busy)
+            {
+                _menu.Items.Add(new ToolStripMenuItem("업데이트 다운로드 중…") { Enabled = false });
+            }
+            else if (_updater != null && _updater.Available != null)
+            {
+                var avail = _updater.Available;
+                var updateItem = new ToolStripMenuItem(EscapeMenuText("업데이트 가능 (v" + avail.Version + " 설치…)"));
+                updateItem.Click += (s, e) => _updater.PromptAndInstall(avail);
+                _menu.Items.Add(updateItem);
+            }
+            else
+            {
+                var checkItem = new ToolStripMenuItem("업데이트 확인…");
+                checkItem.Click += (s, e) =>
+                {
+                    if (_updater != null)
+                    {
+                        var unused = _updater.CheckAsync(true);
+                    }
+                };
+                _menu.Items.Add(checkItem);
+            }
+
             _menu.Items.Add(new ToolStripMenuItem("버전 " + Config.AppVersion) { Enabled = false });
 
             _menu.Items.Add(new ToolStripSeparator());
@@ -505,6 +532,7 @@ namespace Copypaste
             try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
             try { if (_flashTimer != null) { _flashTimer.Stop(); _flashTimer.Dispose(); _flashTimer = null; } } catch { }
             try { if (_watcher != null) { _watcher.Dispose(); _watcher = null; } } catch { }
+            try { if (_updater != null) { _updater.Dispose(); _updater = null; } } catch { }
             try { if (_server != null) { _server.Dispose(); _server = null; } } catch { }
             try { if (_tailscale != null) { _tailscale.Dispose(); _tailscale = null; } } catch { }
             try

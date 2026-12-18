@@ -80,6 +80,7 @@ Windows 기본 내장 `.NET Framework 4.8`을 사용하므로 별도 런타임 �
 - **공유 목록 페이지 열기**: `https://<기기>.ts.net:8765/` 를 브라우저에서 엽니다.
 - **모든 공유 링크 끊기**: 생성된 모든 링크와 임시 텍스트·이미지 데이터를 즉시 삭제합니다.
 - **로그인 시 자동 실행**: OS 로그인 시 자동 시작을 켜거나 끕니다.
+- **업데이트 확인… / 업데이트 가능 (vX.Y.Z 설치…)**: GitHub Releases에서 새 버전을 확인하고 SHA-256 검증 후 원클릭으로 자동 업데이트·재시작합니다.
 - **Copypaste 제거…**: 자동 실행, `tailscale serve` 설정, 공유 목록, 로그, 앱까지 한 번에 정리합니다.
 
 ---
@@ -88,7 +89,7 @@ Windows 기본 내장 `.NET Framework 4.8`을 사용하므로 별도 런타임 �
 
 | 구분 | macOS | Windows |
 | --- | --- | --- |
-| **업데이트** | 새 DMG의 앱을 `Applications`에 끌어다 놓고 **대치** (실행 중이던 앱이 자동으로 새 버전으로 재시작됨) | 새 `Copypaste-<버전>-windows-setup.exe` 실행 (이전 버전을 자동 종료 후 교체·실행) |
+| **업데이트** | 메뉴 막대 → **업데이트 확인…** (원클릭 자동 업데이트) 또는 새 DMG를 `Applications`에 끌어다 놓고 **대치** | 시스템 트레이 → **업데이트 확인…** (원클릭 자동 업데이트) 또는 새 `Copypaste-<버전>-windows-setup.exe` 실행 |
 | **제거** | 메뉴 막대 → **Copypaste 제거…** (또는 `copypaste --uninstall`) | 시스템 트레이 → **Copypaste 제거…**, Windows **설정 → 앱**, 또는 `Copypaste.exe --uninstall` |
 
 > 앱 파일만 수동으로 지우면 `tailscale serve` 설정이 남을 수 있으므로 가급적 위 제거 기능을 사용해 주세요.
