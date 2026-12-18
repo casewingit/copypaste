@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for Copypaste (per-user install, no UAC/admin required)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 
 [Setup]

@@ -15,6 +15,9 @@ namespace Copypaste
         public const string RunRegistryKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         public const string RunValueName = "Copypaste";
         public const string MarkerFormatName = "com.copypaste.marker";
+        public const int SyncMaxTextBytes = 256 * 1024;      // 256 KB 초과 텍스트는 링크로 동기화
+        public const int SyncMaxImageBytes = 5 * 1024 * 1024; // 5 MB 초과 이미지는 링크로 동기화
+        public const int SyncMaxLinkBytes = 8 * 1024;
 
         public static readonly string DataDir;
         public static readonly string BlobsDir;
@@ -314,6 +317,44 @@ namespace Copypaste
             catch (Exception ex)
             {
                 Log("로그인 시 자동 실행 설정 실패: " + ex.Message);
+            }
+        }
+
+        public static bool GetSyncEnabled()
+        {
+            var env = Environment.GetEnvironmentVariable("COPYPASTE_SYNC");
+            if (!string.IsNullOrWhiteSpace(env))
+            {
+                var v = env.Trim().ToLowerInvariant();
+                return v != "0" && v != "false" && v != "off";
+            }
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RegistryKeyPath, false))
+                {
+                    if (key == null) return true;
+                    var val = key.GetValue("syncEnabled");
+                    if (val == null) return true;
+                    return Convert.ToInt32(val, CultureInfo.InvariantCulture) != 0;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        public static void SetSyncEnabled(bool enabled)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(RegistryKeyPath))
+                {
+                    if (key != null) key.SetValue("syncEnabled", enabled ? 1 : 0, RegistryValueKind.DWord);
+                }
+            }
+            catch
+            {
             }
         }
     }

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -36,6 +37,7 @@ namespace Copypaste
                 return;
             }
 
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -162,12 +164,13 @@ namespace Copypaste
         private TailscaleClient _tailscale;
         private HttpServer _server;
         private ClipboardWatcher _watcher;
+        private Updater _updater;
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _menu;
         private Control _uiControl;
         private Timer _flashTimer;
         private Icon _currentIcon;
-        private bool _flashingCopied;
+        private TrayIconKind? _flashKind;
 
         public bool Start()
         {
@@ -179,7 +182,16 @@ namespace Copypaste
 
             _store = new Store();
             _tailscale = new TailscaleClient();
-            _server = new HttpServer(_store, _tailscale);
+            _server = new HttpServer(_store, _tailscale, (kind, body, hash, url, from) =>
+            {
+                InvokeOnUi(() =>
+                {
+                    if (_watcher != null)
+                    {
+                        _watcher.ApplyRemoteSync(kind, body, hash, url, from);
+                    }
+                });
+            });
 
             try
             {
@@ -219,16 +231,18 @@ namespace Copypaste
             _flashTimer.Tick += (s, e) =>
             {
                 _flashTimer.Stop();
-                _flashingCopied = false;
+                _flashKind = null;
                 RefreshIcon();
             };
 
-            _watcher = new ClipboardWatcher(_store, _tailscale, OnShared);
+            _watcher = new ClipboardWatcher(_store, _tailscale, () => FlashIcon(TrayIconKind.Copied), () => FlashIcon(TrayIconKind.Received));
+            _updater = new Updater(InvokeOnUi, () => ExitThread());
             _tailscale.StatusChanged += () => InvokeOnUi(RefreshIcon);
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
             RefreshIcon();
             _tailscale.Start();
+            _updater.StartPeriodicChecks();
             FirstRunSetup();
 
             return true;
@@ -279,9 +293,9 @@ namespace Copypaste
             }
         }
 
-        private void OnShared()
+        private void FlashIcon(TrayIconKind kind)
         {
-            _flashingCopied = true;
+            _flashKind = kind;
             RefreshIcon();
             _flashTimer.Stop();
             _flashTimer.Start();
@@ -290,8 +304,8 @@ namespace Copypaste
         private void RefreshIcon()
         {
             if (_trayIcon == null) return;
-            var kind = _flashingCopied
-                ? TrayIconKind.Copied
+            var kind = _flashKind.HasValue
+                ? _flashKind.Value
                 : _tailscale.Problem != null
                     ? TrayIconKind.Problem
                     : (_watcher != null && _watcher.Paused)
@@ -350,7 +364,12 @@ namespace Copypaste
             else
             {
                 var id = _tailscale.Identity;
-                var hostItem = new ToolStripMenuItem(EscapeMenuText(id != null ? id.Host : "")) { Enabled = false };
+                var host = id != null ? id.Host : "";
+                var peerCount = _tailscale.Peers.Count;
+                var headerTitle = peerCount > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} (온라인 기기 {1}대)", host, peerCount)
+                    : host;
+                var hostItem = new ToolStripMenuItem(EscapeMenuText(headerTitle)) { Enabled = false };
                 _menu.Items.Add(hostItem);
             }
 
@@ -375,11 +394,19 @@ namespace Copypaste
 
             _menu.Items.Add(new ToolStripSeparator());
 
+            var syncItem = new ToolStripMenuItem("다른 기기와 클립보드 자동 동기화") { Checked = _watcher.SyncEnabled };
+            syncItem.Click += (s, e) =>
+            {
+                _watcher.SyncEnabled = !_watcher.SyncEnabled;
+                Config.SetSyncEnabled(_watcher.SyncEnabled);
+            };
+            _menu.Items.Add(syncItem);
+
             var pauseItem = new ToolStripMenuItem("일시 정지") { Checked = _watcher.Paused };
             pauseItem.Click += (s, e) =>
             {
                 _watcher.Paused = !_watcher.Paused;
-                _flashingCopied = false;
+                _flashKind = null;
                 RefreshIcon();
             };
             _menu.Items.Add(pauseItem);
@@ -402,6 +429,30 @@ namespace Copypaste
             var uninstallItem = new ToolStripMenuItem("Copypaste 제거…");
             uninstallItem.Click += (s, e) => Uninstall();
             _menu.Items.Add(uninstallItem);
+
+            if (_updater != null && _updater.Busy)
+            {
+                _menu.Items.Add(new ToolStripMenuItem("업데이트 다운로드 중…") { Enabled = false });
+            }
+            else if (_updater != null && _updater.Available != null)
+            {
+                var avail = _updater.Available;
+                var updateItem = new ToolStripMenuItem(EscapeMenuText("업데이트 가능 (v" + avail.Version + " 설치…)"));
+                updateItem.Click += (s, e) => _updater.PromptAndInstall(avail);
+                _menu.Items.Add(updateItem);
+            }
+            else
+            {
+                var checkItem = new ToolStripMenuItem("업데이트 확인…");
+                checkItem.Click += (s, e) =>
+                {
+                    if (_updater != null)
+                    {
+                        var unused = _updater.CheckAsync(true);
+                    }
+                };
+                _menu.Items.Add(checkItem);
+            }
 
             _menu.Items.Add(new ToolStripMenuItem("버전 " + Config.AppVersion) { Enabled = false });
 
@@ -481,6 +532,7 @@ namespace Copypaste
             try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
             try { if (_flashTimer != null) { _flashTimer.Stop(); _flashTimer.Dispose(); _flashTimer = null; } } catch { }
             try { if (_watcher != null) { _watcher.Dispose(); _watcher = null; } } catch { }
+            try { if (_updater != null) { _updater.Dispose(); _updater = null; } } catch { }
             try { if (_server != null) { _server.Dispose(); _server = null; } } catch { }
             try { if (_tailscale != null) { _tailscale.Dispose(); _tailscale = null; } } catch { }
             try

@@ -10,6 +10,7 @@ namespace Copypaste
     {
         Normal,
         Copied,
+        Received,
         Paused,
         Problem
     }
@@ -55,6 +56,9 @@ namespace Copypaste
                         break;
                     case TrayIconKind.Copied:
                         DrawCopied(g);
+                        break;
+                    case TrayIconKind.Received:
+                        DrawReceived(g);
                         break;
                     case TrayIconKind.Paused:
                         DrawPaused(g, fg);
@@ -122,6 +126,29 @@ namespace Copypaste
                     new PointF(9.5f, 16.5f),
                     new PointF(14.2f, 21.2f),
                     new PointF(22.8f, 11.4f)
+                });
+            }
+        }
+
+        private static void DrawReceived(Graphics g)
+        {
+            using (var fill = new SolidBrush(Color.FromArgb(14, 165, 233)))
+            {
+                g.FillEllipse(fill, 3, 3, 26, 26);
+            }
+            using (var pen = new Pen(Color.White, 3.2f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+                LineJoin = LineJoin.Round
+            })
+            {
+                g.DrawLine(pen, 16f, 9.5f, 16f, 21.5f);
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(11f, 17f),
+                    new PointF(16f, 22f),
+                    new PointF(21f, 17f)
                 });
             }
         }

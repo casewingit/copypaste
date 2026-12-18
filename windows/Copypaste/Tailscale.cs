@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace Copypaste
@@ -19,7 +21,10 @@ namespace Copypaste
     {
         private readonly object _lock = new object();
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        private readonly HttpClient _syncHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
         private TailscaleIdentity _identity;
+        private List<string> _peers = new List<string>();
+        private DateTime _lastServeCheckUtc = DateTime.MinValue;
         private string _problem = "Tailscale 연결 확인 중…";
         private Timer _recheckTimer;
         private bool _disposed;
@@ -29,6 +34,11 @@ namespace Copypaste
         public TailscaleIdentity Identity
         {
             get { lock (_lock) { return _identity; } }
+        }
+
+        public List<string> Peers
+        {
+            get { lock (_lock) { return new List<string>(_peers); } }
         }
 
         public string Problem
@@ -159,8 +169,15 @@ namespace Copypaste
 
         internal static bool TryParseStatus(string jsonText, out TailscaleIdentity identity, out string backendState)
         {
+            List<string> unused;
+            return TryParseStatus(jsonText, out identity, out backendState, out unused);
+        }
+
+        internal static bool TryParseStatus(string jsonText, out TailscaleIdentity identity, out string backendState, out List<string> onlinePeers)
+        {
             identity = null;
             backendState = null;
+            onlinePeers = new List<string>();
             if (string.IsNullOrWhiteSpace(jsonText)) return false;
 
             try
@@ -187,22 +204,58 @@ namespace Copypaste
                 dns = dns.Trim().TrimEnd('.');
 
                 var login = "";
+                string selfUid = null;
                 object uidObj;
                 object usersObj;
-                if (me.TryGetValue("UserID", out uidObj) && uidObj != null &&
-                    root.TryGetValue("User", out usersObj))
+                if (me.TryGetValue("UserID", out uidObj) && uidObj != null)
                 {
-                    var users = usersObj as Dictionary<string, object>;
-                    var uidKey = Convert.ToString(uidObj, CultureInfo.InvariantCulture);
-                    object userObj;
-                    if (users != null && uidKey != null && users.TryGetValue(uidKey, out userObj))
+                    selfUid = Convert.ToString(uidObj, CultureInfo.InvariantCulture);
+                    if (root.TryGetValue("User", out usersObj))
                     {
-                        var user = userObj as Dictionary<string, object>;
-                        object loginObj;
-                        if (user != null && user.TryGetValue("LoginName", out loginObj) && loginObj is string)
+                        var users = usersObj as Dictionary<string, object>;
+                        object userObj;
+                        if (users != null && selfUid != null && users.TryGetValue(selfUid, out userObj))
                         {
-                            login = (string)loginObj;
+                            var user = userObj as Dictionary<string, object>;
+                            object loginObj;
+                            if (user != null && user.TryGetValue("LoginName", out loginObj) && loginObj is string)
+                            {
+                                login = (string)loginObj;
+                            }
                         }
+                    }
+                }
+
+                // 같은 계정의 온라인 피어 추출 (자기 자신·태그 기기 제외)
+                object peerMapObj;
+                if (!string.IsNullOrEmpty(selfUid) && root.TryGetValue("Peer", out peerMapObj))
+                {
+                    var peerMap = peerMapObj as Dictionary<string, object>;
+                    if (peerMap != null)
+                    {
+                        foreach (var kv in peerMap)
+                        {
+                            var p = kv.Value as Dictionary<string, object>;
+                            if (p == null) continue;
+                            object onlineObj;
+                            if (!p.TryGetValue("Online", out onlineObj) || !(onlineObj is bool) || !(bool)onlineObj) continue;
+
+                            object puidObj;
+                            if (!p.TryGetValue("UserID", out puidObj) || puidObj == null) continue;
+                            var puid = Convert.ToString(puidObj, CultureInfo.InvariantCulture);
+                            if (!string.Equals(puid, selfUid, StringComparison.Ordinal)) continue;
+
+                            object tagsObj;
+                            if (p.TryGetValue("Tags", out tagsObj) && tagsObj is object[] && ((object[])tagsObj).Length > 0) continue;
+
+                            object pdnsObj;
+                            if (!p.TryGetValue("DNSName", out pdnsObj) || !(pdnsObj is string)) continue;
+                            var pdns = ((string)pdnsObj).Trim().TrimEnd('.');
+                            if (string.IsNullOrEmpty(pdns) || string.Equals(pdns, dns, StringComparison.OrdinalIgnoreCase)) continue;
+
+                            onlinePeers.Add(pdns);
+                        }
+                        onlinePeers.Sort(StringComparer.OrdinalIgnoreCase);
                     }
                 }
 
@@ -442,14 +495,21 @@ namespace Copypaste
 
             TailscaleIdentity parsed = null;
             string backendState = null;
-            if (code == 0 && TryParseStatus(data, out parsed, out backendState) && parsed != null &&
+            List<string> peers = null;
+            if (code == 0 && TryParseStatus(data, out parsed, out backendState, out peers) && parsed != null &&
                 (string.IsNullOrEmpty(backendState) || string.Equals(backendState, "Running", StringComparison.OrdinalIgnoreCase)))
             {
                 bool first;
+                bool needServeCheck;
                 lock (_lock)
                 {
                     first = _identity == null;
+                    var prevHost = _identity != null ? _identity.Host : null;
                     _identity = parsed;
+                    _peers = peers ?? new List<string>();
+                    needServeCheck = _problem != null ||
+                                     !string.Equals(prevHost, parsed.Host, StringComparison.OrdinalIgnoreCase) ||
+                                     (DateTime.UtcNow - _lastServeCheckUtc).TotalSeconds >= 600;
                 }
                 if (first)
                 {
@@ -461,10 +521,14 @@ namespace Copypaste
                 {
                     SetProblem("태그된 기기에서는 사용할 수 없습니다 (소유 계정 없음)");
                 }
-                else
+                else if (needServeCheck)
                 {
                     var prevProblem = Problem;
                     var problem = EnsureServe(binary, parsed.Host);
+                    if (problem == null)
+                    {
+                        lock (_lock) { _lastServeCheckUtc = DateTime.UtcNow; }
+                    }
                     if (problem == null && prevProblem != null)
                     {
                         Config.Log(string.Format(CultureInfo.InvariantCulture, "준비 완료: https://{0}:{1}/", parsed.Host, Config.PublicPort));
@@ -472,7 +536,7 @@ namespace Copypaste
                     SetProblem(problem);
                 }
 
-                ScheduleNext(Problem == null ? 600000 : 30000);
+                ScheduleNext(Problem == null ? 60000 : 30000);
             }
             else
             {
@@ -484,7 +548,11 @@ namespace Copypaste
                 {
                     why += " (" + backendState + ")";
                 }
-                lock (_lock) { _identity = null; }
+                lock (_lock)
+                {
+                    _identity = null;
+                    _peers = new List<string>();
+                }
                 SetProblem(why);
                 ScheduleNext(30000);
             }
@@ -520,6 +588,45 @@ namespace Copypaste
                 HttpServer.PctEncode(share.Name));
         }
 
+        public void BroadcastSync(string kind, byte[] body, string hash, string url)
+        {
+            if (_disposed || Problem != null || body == null || body.Length == 0) return;
+            var id = Identity;
+            if (id == null || string.IsNullOrEmpty(id.Host)) return;
+            var peers = Peers;
+            if (peers.Count == 0) return;
+
+            var payload = (byte[])body.Clone();
+            var fromHost = id.Host;
+            for (var i = 0; i < peers.Count; i++)
+            {
+                var peer = peers[i];
+                var _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var dest = string.Format(CultureInfo.InvariantCulture, "https://{0}:{1}/sync", peer, Config.PublicPort);
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, dest))
+                        {
+                            req.Content = new ByteArrayContent(payload);
+                            req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                            req.Headers.Add("X-Copypaste-Sync", "1");
+                            req.Headers.Add("X-Copypaste-Kind", kind);
+                            req.Headers.Add("X-Copypaste-Hash", hash ?? "");
+                            req.Headers.Add("X-Copypaste-Url", url ?? "");
+                            req.Headers.Add("X-Copypaste-From", fromHost);
+                            using (var res = await _syncHttp.SendAsync(req).ConfigureAwait(false))
+                            {
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+            }
+        }
+
         public void Dispose()
         {
             lock (_lock)
@@ -531,6 +638,7 @@ namespace Copypaste
                     _recheckTimer = null;
                 }
             }
+            try { _syncHttp.Dispose(); } catch { }
         }
     }
 }
